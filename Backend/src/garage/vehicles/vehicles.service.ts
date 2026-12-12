@@ -1,4 +1,4 @@
-import { Injectable, Logger, NotFoundException, BadRequestException, Optional } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException, BadRequestException } from '@nestjs/common';
 import { Drivetrain, FuelType, NotificationType, Vehicle, VehicleTransmission } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { prefixedId, IdPrefix } from '../../common/ulid.util';
@@ -17,14 +17,14 @@ import { RealtimeGateway } from '../../realtime/realtime.gateway';
 import { NotificationsService } from '../../notifications/notifications.service';
 import { VehicleImagesService } from '../vehicle-images/vehicle-images.service';
 import { IMAGE_REVIEW_REASONS, type IdentityPlan } from '../vehicle-images/vehicle-image.identity';
-import { AtomicBudget } from '../../redis/atomic-budget.service';
 import { presentVehicleImage } from '../vehicle-images/vehicle-image.state';
 
-/** New hand-entered car pictures one owner may start per day. */
-const MANUAL_IMAGES_PER_USER_DAY = 3;
-/** New hand-entered car pictures everyone together may start per day. */
-const MANUAL_IMAGES_ALL_DAY = 100;
-const DAY_SECONDS = 24 * 60 * 60;
+/**
+ * A hand-entered vehicle's picture: none. A typed model name may not be a real
+ * car, so nothing is generated or asked of the pipeline — it keeps the
+ * placeholder, at no cost.
+ */
+const MANUAL_IMAGE_PLAN: IdentityPlan = { kind: 'review', reason: IMAGE_REVIEW_REASONS.MANUAL_MODEL };
 
 @Injectable()
 export class VehiclesService {
@@ -35,7 +35,6 @@ export class VehiclesService {
     private readonly realtime: RealtimeGateway,
     private readonly notifications: NotificationsService,
     private readonly images: VehicleImagesService,
-    @Optional() private readonly budget?: AtomicBudget,
   ) {}
 
   async list(userId: string, opts: { includeDeleted: boolean; include3d: boolean }) {
@@ -75,19 +74,14 @@ export class VehiclesService {
       model3dAssetId = dto.trim_id ? await this.resolve3dAsset(dto.trim_id) : null;
       sourceData = { makeId: source.makeId, modelId: source.modelId, customMakeName: null, customModelName: null };
     } else {
-      // No catalog row: no trim/engine/3D. The picture comes from an unverified
-      // identity under custom: ids, generated from the typed names and reviewed.
-      const makeName = await this.assertManualRefs(source, dto.year);
-      imagePlan = await this.manualImagePlan(userId, {
-        year: dto.year,
-        makeId: source.makeId,
-        makeName,
-        modelName: source.customModelName,
-      });
+      // No catalog row: no trim/engine/3D, and no picture — a typed model name
+      // may not be a real car, so nothing is generated; it keeps the placeholder.
+      await this.assertManualRefs(source, dto.year);
+      imagePlan = MANUAL_IMAGE_PLAN;
       sourceData = {
         makeId: source.makeId,
         modelId: null,
-        customMakeName: source.customMakeName,
+        customMakeName: null,
         customModelName: source.customModelName,
       };
     }
@@ -216,18 +210,9 @@ export class VehiclesService {
   async update(userId: string, vehicleId: string, dto: UpdateVehicleDto) {
     const owned = await this.assertOwned(userId, vehicleId);
     const renamed = this.planManualRename(owned, dto);
-    // A renamed manual vehicle is a different car to picture: re-plan its image.
-    const renamePlan =
-      renamed.customMakeName !== undefined || renamed.customModelName !== undefined
-        ? await this.manualImagePlan(userId, {
-            year: owned.year,
-            makeId: owned.makeId,
-            makeName: owned.makeId
-              ? (await this.prisma.vehicleMake.findUnique({ where: { id: owned.makeId } }))?.name ?? ''
-              : renamed.customMakeName ?? owned.customMakeName ?? '',
-            modelName: renamed.customModelName ?? owned.customModelName ?? '',
-          })
-        : null;
+    // A renamed manual vehicle stays on the placeholder (and leaves any earlier
+    // generated picture behind).
+    const renamePlan = renamed.customModelName !== undefined ? MANUAL_IMAGE_PLAN : null;
     const variant =
       dto.variant_model_id !== undefined
         ? await this.planVariantPick(owned, dto.variant_model_id)
@@ -354,16 +339,15 @@ export class VehiclesService {
   }
 
   /**
-   * A manual vehicle: its catalog make (if any) exists and is offered, the year
-   * is not in the future, and the typed names do not duplicate an offered
-   * catalog row (the owner should pick that row instead, with its exact fit).
-   * Only active makes count: a hidden make cannot be picked, so typing it is
-   * the owner's only way to add such a car. Returns the make's display name.
+   * A manual vehicle: its catalog make exists and is offered (picked from the
+   * list), the year is not in the future, and the typed model does not duplicate
+   * an offered catalog row (the owner should pick that row instead, with its
+   * exact fit).
    */
   private async assertManualRefs(
     source: Extract<VehicleSource, { kind: 'manual' }>,
     year: number,
-  ) {
+  ): Promise<void> {
     const latest = currentYearInUzbekistan();
     if (year > latest) {
       throw new BadRequestException({
@@ -372,39 +356,16 @@ export class VehiclesService {
         details: { year, year_to: latest },
       });
     }
-    const makeId = source.makeId;
-    let makeName = source.customMakeName ?? '';
-    if (makeId) {
-      const make = await this.prisma.vehicleMake.findUnique({ where: { id: makeId } });
-      if (!make || !make.isActive) throw new BadRequestException('Unknown make_id');
-      makeName = make.name;
-    } else {
-      const makes = await this.prisma.vehicleMake.findMany({
-        where: { isActive: true },
-        select: { id: true, name: true },
-      });
-      const match = makes.find((m) => nameKey(m.name) === nameKey(source.customMakeName!));
-      if (match) {
-        // The make is listed: the model may be too; otherwise point the app at
-        // the listed make so the owner types only the model.
-        const model = await this.findCatalogModel(match.id, source.customModelName);
-        throw new BadRequestException({
-          code: 'VEHICLE_IN_CATALOG',
-          message: `${match.name} is in the catalog; choose it from the list.`,
-          details: { make_id: match.id, model_id: model?.id ?? null },
-        });
-      }
-      return makeName;
-    }
-    const model = await this.findCatalogModel(makeId, source.customModelName);
+    const make = await this.prisma.vehicleMake.findUnique({ where: { id: source.makeId } });
+    if (!make || !make.isActive) throw new BadRequestException('Unknown make_id');
+    const model = await this.findCatalogModel(source.makeId, source.customModelName);
     if (model) {
       throw new BadRequestException({
         code: 'VEHICLE_IN_CATALOG',
         message: `${model.name} is in the catalog; choose it from the list.`,
-        details: { make_id: makeId, model_id: model.id },
+        details: { make_id: source.makeId, model_id: model.id },
       });
     }
-    return makeName;
   }
 
   /** The make's offered catalog model with this name (case/space-insensitive), if any. */
@@ -417,43 +378,12 @@ export class VehiclesService {
   }
 
   /**
-   * PATCH custom_make_name / custom_model_name: renames a manual vehicle only.
-   * A catalog vehicle (or a manual one with a catalog make, for the make name)
-   * refuses them, so a row never mixes catalog ids with typed names.
+   * PATCH custom_model_name: renames a manual vehicle's model only. A catalog
+   * vehicle refuses it, so a row never mixes catalog ids with typed names. The
+   * make is never typed: custom_make_name is refused for every vehicle.
    */
-  /**
-   * The picture plan for a hand-entered vehicle. Typed names are open text, and
-   * with generation first every new one is a paid image generation, so a name no
-   * owner has typed before takes one unit of the owner's daily allowance and of
-   * everyone's. Past either (or when Redis can't say) the vehicle still saves,
-   * on the placeholder. A name already pictured or requested costs nothing.
-   */
-  private async manualImagePlan(
-    userId: string,
-    input: Parameters<VehicleImagesService['planManual']>[0],
-  ): Promise<IdentityPlan | null> {
-    const plan = this.images.planManual(input);
-    if (!plan || plan.kind !== 'request' || !this.budget) return plan;
-    const known = await this.prisma.vehicleImageIdentity.findUnique({
-      where: { identityKey: plan.identityKey },
-      select: { identityKey: true },
-    });
-    if (known) return plan;
-    try {
-      const decision = await this.budget.reserve([
-        { key: `vehicle-image:manual:user:${userId}`, limit: MANUAL_IMAGES_PER_USER_DAY, windowSeconds: DAY_SECONDS },
-        { key: 'vehicle-image:manual:all', limit: MANUAL_IMAGES_ALL_DAY, windowSeconds: DAY_SECONDS },
-      ]);
-      if (decision.allowed) return plan;
-      this.logger.warn(`vehicle-image manual budget spent (${decision.refusedBy.startsWith('vehicle-image:manual:user') ? 'owner' : 'all'})`);
-    } catch (err) {
-      this.logger.warn(`vehicle-image manual budget unreadable: ${(err as Error)?.name ?? 'error'}`);
-    }
-    return { kind: 'review', reason: IMAGE_REVIEW_REASONS.MANUAL_IMAGE_BUDGET };
-  }
-
   private planManualRename(vehicle: Vehicle, dto: UpdateVehicleDto) {
-    const data: { customMakeName?: string; customModelName?: string } = {};
+    const data: { customModelName?: string } = {};
     if (dto.custom_model_name !== undefined) {
       if (vehicle.modelId !== null) {
         throw new BadRequestException({ code: 'VEHICLE_SOURCE_INVALID', message: 'Only a manual vehicle has a custom model name' });
@@ -461,10 +391,10 @@ export class VehiclesService {
       data.customModelName = normalizeVehicleName(dto.custom_model_name, 'custom_model_name');
     }
     if (dto.custom_make_name !== undefined) {
-      if (vehicle.modelId !== null || vehicle.makeId !== null) {
-        throw new BadRequestException({ code: 'VEHICLE_SOURCE_INVALID', message: 'This vehicle has a catalog make' });
-      }
-      data.customMakeName = normalizeVehicleName(dto.custom_make_name, 'custom_make_name');
+      throw new BadRequestException({
+        code: 'VEHICLE_MAKE_NOT_LISTED',
+        message: 'Choose the make from the list; only the model can be typed',
+      });
     }
     return data;
   }

@@ -46,7 +46,7 @@ export class UpdateVehicleDto {
   @MaxLength(64)
   variant_model_id?: string | null;
 
-  /** Rename a manual vehicle's typed make (only when it has no catalog make). */
+  /** Retired: renaming to a typed make. Always refused (VEHICLE_MAKE_NOT_LISTED). */
   @IsOptional()
   @IsString()
   @MaxLength(200)

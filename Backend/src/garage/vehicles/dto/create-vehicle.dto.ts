@@ -16,7 +16,7 @@ export const FUEL_TYPES = ['petrol', 'diesel', 'hybrid', 'electric', 'gas'];
 const HEX = /^#[0-9A-Fa-f]{6,8}$/;
 
 export class CreateVehicleDto {
-  /** Catalog make. Optional only for a manual vehicle that names its make in custom_make_name. */
+  /** Catalog make, picked from the list. Required for every vehicle, manual ones too. */
   @IsOptional()
   @IsString()
   @MaxLength(64)
@@ -28,7 +28,7 @@ export class CreateVehicleDto {
   @MaxLength(64)
   model_id?: string;
 
-  /** Owner-typed make when the catalog has none; never with make_id. */
+  /** Retired: a typed make. Always refused (VEHICLE_MAKE_NOT_LISTED); kept so old clients get that code. */
   @IsOptional()
   @IsString()
   @MaxLength(200)

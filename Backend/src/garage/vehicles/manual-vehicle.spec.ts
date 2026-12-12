@@ -4,8 +4,6 @@ import { VehiclesService } from './vehicles.service';
 import { presentVehicle } from './vehicle.presenter';
 import { currentYearInUzbekistan } from './vehicle-year';
 import { toVehicleFitContext, vehicleFitWhere } from '../../catalog/compatibility/vehicle-fitment';
-import { VehicleImagesService } from '../vehicle-images/vehicle-images.service';
-import { manualIdentityIds } from './manual-vehicle';
 
 const code = (fn: () => unknown) => {
   try {
@@ -37,13 +35,20 @@ describe('parseVehicleSource', () => {
     });
   });
 
-  it('accepts a listed make with a typed model, or a typed make and model', () => {
+  it('accepts a listed make with a typed model', () => {
     expect(parseVehicleSource({ make_id: 'kia', custom_model_name: ' EV9 ' })).toEqual({
-      kind: 'manual', makeId: 'kia', customMakeName: null, customModelName: 'EV9',
+      kind: 'manual', makeId: 'kia', customModelName: 'EV9',
     });
-    expect(parseVehicleSource({ custom_make_name: 'Zeekr', custom_model_name: '001' })).toEqual({
-      kind: 'manual', makeId: null, customMakeName: 'Zeekr', customModelName: '001',
-    });
+  });
+
+  it('refuses a typed make: only the model can be typed', () => {
+    for (const dto of [
+      { custom_make_name: 'Havo', custom_model_name: 'Havo' },
+      { make_id: 'kia', custom_make_name: 'Kia', custom_model_name: 'EV9' },
+      { custom_make_name: 'Zeekr' },
+    ]) {
+      expect(code(() => parseVehicleSource(dto))).toBe('VEHICLE_MAKE_NOT_LISTED');
+    }
   });
 
   it('refuses mixed or incomplete requests instead of guessing', () => {
@@ -51,8 +56,6 @@ describe('parseVehicleSource', () => {
       {},
       { make_id: 'kia' },
       { make_id: 'kia', model_id: 'kia-k5', custom_model_name: 'K5' },
-      { make_id: 'kia', custom_make_name: 'Kia', custom_model_name: 'EV9' },
-      { custom_make_name: 'Zeekr' },
       { custom_model_name: '001' },
       { make_id: 'kia', custom_model_name: 'EV9', trim_id: 'x' },
     ]) {
@@ -76,13 +79,11 @@ function manualRow(over: Record<string, unknown> = {}) {
   };
 }
 
-function setup(stored: Record<string, unknown> = manualRow(), budget?: any) {
+function setup(stored: Record<string, unknown> = manualRow()) {
   const prisma: any = {
-    vehicleImageIdentity: { findUnique: jest.fn().mockResolvedValue(null) },
     vehicleMake: {
       findUnique: jest.fn(async ({ where }: any) =>
         ({ kia: { id: 'kia', name: 'Kia', isActive: true }, lada: { id: 'lada', name: 'Lada', isActive: false } } as any)[where.id] ?? null),
-      findMany: jest.fn().mockResolvedValue([{ id: 'kia', name: 'Kia' }, { id: 'chevrolet', name: 'Chevrolet' }]),
     },
     vehicleModelRef: {
       findMany: jest.fn(async ({ where }: any) => (where.makeId === 'kia' ? [{ id: 'kia-k5', name: 'K5' }] : [])),
@@ -105,14 +106,11 @@ function setup(stored: Record<string, unknown> = manualRow(), budget?: any) {
     stage: jest.fn(async (_tx: any, _id: string, plan: any) => ({ data: {}, outboxId: plan ? 'x' : null })),
     kick: jest.fn(),
   };
-  // The real manual plan, so these tests see the identity the pipeline gets.
-  images.planManual = VehicleImagesService.prototype.planManual.bind(images);
   const service = new VehiclesService(
     prisma,
     { emitGarageEvent: jest.fn() } as any,
     { emit: jest.fn() } as any,
     images,
-    budget,
   );
   return { service, prisma, images };
 }
@@ -121,44 +119,41 @@ const errorCode = async (p: Promise<unknown>) =>
   p.then(() => null, (e: BadRequestException) => (e.getResponse() as { code?: string }).code ?? (e.getResponse() as any).message);
 
 describe('VehiclesService manual vehicles', () => {
-  it('saves a listed make with a typed model: no catalog model id, an unverified picture request', async () => {
+  it('saves a listed make with a typed model: no catalog model id, and no picture — the placeholder', async () => {
     const { service, prisma, images } = setup();
     const v = await service.create('usr_1', { make_id: 'kia', custom_model_name: 'EV9', year: 2024 } as any);
     expect(prisma.vehicle.create.mock.calls[0][0].data).toMatchObject({
       makeId: 'kia', modelId: null, customMakeName: null, customModelName: 'EV9',
     });
     expect(images.planFor).not.toHaveBeenCalled();
-    const plan = images.stage.mock.calls[0][2];
-    expect(plan).toMatchObject({
-      kind: 'request',
-      verification: 'unverified',
-      identity: { makeId: 'kia', modelId: expect.stringMatching(/^custom:[0-9a-f]{16}$/), identityStatus: 'unverified' },
-      display: { manufacturer: 'Kia', model: 'EV9' },
-    });
+    // Never a pipeline request: nothing is generated for a typed model.
+    expect(images.stage.mock.calls[0][2]).toEqual({ kind: 'review', reason: 'manual_model' });
     expect(v).toMatchObject({ make: { id: 'kia', name: 'Kia' }, model: { id: null, name: 'EV9' }, is_custom: true });
   });
 
-  it('saves a typed make and model with null catalog ids', async () => {
+  it('refuses a typed make before saving anything', async () => {
     const { service, prisma } = setup();
-    const v = await service.create('usr_1', { custom_make_name: 'Zeekr', custom_model_name: '001', year: 2024 } as any);
-    expect(prisma.vehicle.create.mock.calls[0][0].data).toMatchObject({
-      makeId: null, modelId: null, customMakeName: 'Zeekr', customModelName: '001',
+    expect(await errorCode(service.create('usr_1', { custom_make_name: 'Havo', custom_model_name: 'Havo', year: 2023 } as any)))
+      .toBe('VEHICLE_MAKE_NOT_LISTED');
+    expect(prisma.vehicle.create).not.toHaveBeenCalled();
+  });
+
+  it('an older car with a typed make still reads as before', () => {
+    expect(presentVehicle(manualRow() as any, false)).toMatchObject({
+      make: { id: null, name: 'Zeekr', logo_url: null }, model: { id: null, name: '001' }, is_custom: true,
     });
-    expect(v).toMatchObject({ make: { id: null, name: 'Zeekr', logo_url: null }, model: { id: null, name: '001' } });
   });
 
   it('refuses a year after this year for a manual vehicle', async () => {
     const { service } = setup();
     expect(await errorCode(service.create('usr_1', {
-      custom_make_name: 'Zeekr', custom_model_name: '001', year: currentYearInUzbekistan() + 1,
+      make_id: 'kia', custom_model_name: 'EV9', year: currentYearInUzbekistan() + 1,
     } as any))).toBe('VEHICLE_YEAR_IN_FUTURE');
   });
 
   it('points the owner to the catalog when the typed name is listed', async () => {
     const { service } = setup();
     expect(await errorCode(service.create('usr_1', { make_id: 'kia', custom_model_name: ' k5 ', year: 2022 } as any)))
-      .toBe('VEHICLE_IN_CATALOG');
-    expect(await errorCode(service.create('usr_1', { custom_make_name: 'KIA', custom_model_name: 'EV9', year: 2022 } as any)))
       .toBe('VEHICLE_IN_CATALOG');
   });
 
@@ -170,10 +165,12 @@ describe('VehiclesService manual vehicles', () => {
       .toBe('Unknown make_id');
   });
 
-  it('renames a manual vehicle and refuses typed names on a catalog vehicle', async () => {
+  it('renames a manual vehicle\'s model, never its make, and refuses typed names on a catalog vehicle', async () => {
     const manual = setup();
     await manual.service.update('usr_1', 'veh_m', { custom_model_name: ' 001 FR ' } as any);
     expect(manual.prisma.vehicle.update.mock.calls[0][0].data).toMatchObject({ customModelName: '001 FR' });
+    expect(await errorCode(manual.service.update('usr_1', 'veh_m', { custom_make_name: 'Havo' } as any)))
+      .toBe('VEHICLE_MAKE_NOT_LISTED');
 
     const catalog = setup(manualRow({ makeId: 'kia', modelId: 'kia-k5', customMakeName: null, customModelName: null }));
     expect(await errorCode(catalog.service.update('usr_1', 'veh_m', { custom_model_name: 'K5' } as any)))
@@ -181,57 +178,11 @@ describe('VehiclesService manual vehicles', () => {
   });
 });
 
-describe('manual vehicle image identity', () => {
-  it('is stable across case and spacing, so owners of the same typed car share one picture', () => {
-    const a = manualIdentityIds({ makeId: null, makeName: 'Zeekr', modelName: '001 FR' });
-    expect(manualIdentityIds({ makeId: null, makeName: ' ZEEKR', modelName: '001  fr' })).toEqual(a);
-    expect(a.makeId).toMatch(/^custom:[0-9a-f]{16}$/);
-    expect(manualIdentityIds({ makeId: null, makeName: 'Zeekr', modelName: '007' }).modelId).not.toBe(a.modelId);
-    // Cyrillic names get ASCII ids the pipeline accepts.
-    expect(manualIdentityIds({ makeId: null, makeName: 'Москвич', modelName: '3' }).modelId).toMatch(/^custom:[0-9a-f]{16}$/);
-  });
-
-  it('a rename re-plans the picture under the new name', async () => {
+describe('manual vehicle image', () => {
+  it('a rename keeps the placeholder: nothing is generated for the new name', async () => {
     const { service, images } = setup();
     await service.update('usr_1', 'veh_m', { custom_model_name: '007' } as any);
-    const plan = images.stage.mock.calls[0][2];
-    expect(plan).toMatchObject({ kind: 'request', display: { manufacturer: 'Zeekr', model: '007' } });
-  });
-});
-
-describe('manual vehicle image budget', () => {
-  const zeekr = { custom_make_name: 'Zeekr', custom_model_name: '001', year: 2024 } as any;
-
-  it('a new typed name takes one unit of the owner\'s and everyone\'s daily allowance', async () => {
-    const budget = { reserve: jest.fn().mockResolvedValue({ allowed: true }) };
-    const { service, images } = setup(manualRow(), budget);
-    await service.create('usr_1', zeekr);
-    expect(budget.reserve.mock.calls[0][0]).toEqual([
-      expect.objectContaining({ key: 'vehicle-image:manual:user:usr_1', limit: 3, windowSeconds: 86400 }),
-      expect.objectContaining({ key: 'vehicle-image:manual:all', limit: 100, windowSeconds: 86400 }),
-    ]);
-    expect(images.stage.mock.calls[0][2]).toMatchObject({ kind: 'request' });
-  });
-
-  it('past the allowance, or when Redis is down, the car saves on the placeholder with no generation', async () => {
-    for (const reserve of [
-      jest.fn().mockResolvedValue({ allowed: false, refusedBy: 'vehicle-image:manual:user:usr_1' }),
-      jest.fn().mockRejectedValue(new Error('redis down')),
-    ]) {
-      const { service, prisma, images } = setup(manualRow(), { reserve });
-      await service.create('usr_1', zeekr);
-      expect(prisma.vehicle.create).toHaveBeenCalled();
-      expect(images.stage.mock.calls[0][2]).toEqual({ kind: 'review', reason: 'manual_image_budget' });
-    }
-  });
-
-  it('a typed name someone already pictured or requested costs nothing', async () => {
-    const budget = { reserve: jest.fn() };
-    const { service, prisma, images } = setup(manualRow(), budget);
-    prisma.vehicleImageIdentity.findUnique.mockResolvedValue({ identityKey: 'k' });
-    await service.create('usr_1', zeekr);
-    expect(budget.reserve).not.toHaveBeenCalled();
-    expect(images.stage.mock.calls[0][2]).toMatchObject({ kind: 'request' });
+    expect(images.stage.mock.calls[0][2]).toEqual({ kind: 'review', reason: 'manual_model' });
   });
 });
 

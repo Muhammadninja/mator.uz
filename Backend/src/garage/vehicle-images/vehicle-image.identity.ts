@@ -261,11 +261,13 @@ export const IMAGE_REVIEW_REASONS = {
   /** The owner rejected the registry image that covers the vehicle. */
   CATALOG_IMAGE_REJECTED: 'catalog_image_rejected',
   /**
-   * A hand-entered vehicle's typed names would start a new paid generation, and
-   * the owner's or everyone's daily allowance for those is spent (or Redis could
-   * not say). The vehicle keeps the placeholder; renaming it tries again.
+   * Retired: a hand-entered vehicle's paid generation hit its daily allowance.
+   * Hand-entered vehicles are no longer generated (MANUAL_MODEL); the value
+   * stays for rows written before.
    */
   MANUAL_IMAGE_BUDGET: 'manual_image_budget',
+  /** A hand-entered (typed) model: never generated, always the placeholder. */
+  MANUAL_MODEL: 'manual_model',
 } as const;
 export type ImageReviewReason =
   (typeof IMAGE_REVIEW_REASONS)[keyof typeof IMAGE_REVIEW_REASONS];

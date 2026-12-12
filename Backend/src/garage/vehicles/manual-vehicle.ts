@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { BadRequestException } from '@nestjs/common';
 
 /** Longest make or model name an owner may type (the column is VARCHAR(60)). */
@@ -8,18 +7,13 @@ export const MANUAL_NAME_MAX = 60;
  * Where a new vehicle's make and model come from.
  *
  *   catalog  make_id + model_id from the reference catalog (the existing flow)
- *   manual   the catalog lacks the model: custom_model_name, with either a
- *            catalog make_id (the make is listed, the model is not) or a
- *            custom_make_name (neither is listed). Never a fabricated id.
+ *   manual   the catalog lacks the model: a catalog make_id plus the typed
+ *            custom_model_name. The make is always picked from the list —
+ *            a typed make (custom_make_name) is refused. Never a fabricated id.
  */
 export type VehicleSource =
   | { kind: 'catalog'; makeId: string; modelId: string }
-  | {
-      kind: 'manual';
-      makeId: string | null;
-      customMakeName: string | null;
-      customModelName: string;
-    };
+  | { kind: 'manual'; makeId: string; customModelName: string };
 
 export interface VehicleSourceInput {
   make_id?: string;
@@ -62,12 +56,16 @@ const present = (v: unknown) => v !== undefined && v !== null && v !== '';
 
 /**
  * Decide catalog vs manual from the request, or throw VEHICLE_SOURCE_INVALID.
- * A request mixing the two (a model_id with a custom name, both a make_id and a
- * custom make, a trim or engine on a manual vehicle) is refused rather than
- * guessed, so a stored row always satisfies the database CHECK.
+ * A request mixing the two (a model_id with a custom name, a trim or engine on a
+ * manual vehicle) is refused rather than guessed, so a stored row always
+ * satisfies the database CHECK. A typed make is refused: only the model may be
+ * typed (VEHICLE_MAKE_NOT_LISTED).
  */
 export function parseVehicleSource(dto: VehicleSourceInput): VehicleSource {
-  const manual = present(dto.custom_model_name) || present(dto.custom_make_name);
+  if (present(dto.custom_make_name)) {
+    throw invalid('VEHICLE_MAKE_NOT_LISTED', 'Choose the make from the list; only the model can be typed');
+  }
+  const manual = present(dto.custom_model_name);
   if (!manual) {
     if (!present(dto.make_id) || !present(dto.model_id)) {
       throw invalid('VEHICLE_SOURCE_INVALID', 'make_id and model_id are required, or a custom_model_name');
@@ -83,35 +81,15 @@ export function parseVehicleSource(dto: VehicleSourceInput): VehicleSource {
   if (!present(dto.custom_model_name)) {
     throw invalid('VEHICLE_SOURCE_INVALID', 'custom_model_name is required for a manual vehicle');
   }
-  if (present(dto.make_id) === present(dto.custom_make_name)) {
-    throw invalid('VEHICLE_SOURCE_INVALID', 'Give either make_id or custom_make_name');
+  if (!present(dto.make_id)) {
+    throw invalid('VEHICLE_SOURCE_INVALID', 'make_id is required for a manual vehicle');
   }
   return {
     kind: 'manual',
-    makeId: present(dto.make_id) ? dto.make_id! : null,
-    customMakeName: present(dto.custom_make_name)
-      ? normalizeVehicleName(dto.custom_make_name, 'custom_make_name')
-      : null,
+    makeId: dto.make_id!,
     customModelName: normalizeVehicleName(dto.custom_model_name, 'custom_model_name'),
   };
 }
 
 /** Case- and space-insensitive key for comparing a typed name with the catalog. */
 export const nameKey = (name: string) => name.normalize('NFC').replace(/\s+/g, ' ').trim().toLocaleLowerCase('en');
-
-const shortHash = (text: string) => createHash('sha256').update(text).digest('hex').slice(0, 16);
-
-/**
- * Stable image-identity ids for a manual vehicle: `custom:<hash>` of the
- * normalised typed names (Cyrillic and Latin alike), so every owner who types
- * the same car shares one image request and one approved picture. A catalog
- * make keeps its own id. Never stored as vehicles.make_id/model_id.
- */
-export function manualIdentityIds(input: {
-  makeId: string | null;
-  makeName: string;
-  modelName: string;
-}): { makeId: string; modelId: string } {
-  const makeId = input.makeId ?? `custom:${shortHash(nameKey(input.makeName))}`;
-  return { makeId, modelId: `custom:${shortHash(`${makeId}|${nameKey(input.modelName)}`)}` };
-}
