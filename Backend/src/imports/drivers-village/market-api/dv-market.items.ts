@@ -7,6 +7,7 @@
  */
 import { mapHeaders, parseRow } from '../drivers-village-row.parser';
 import type { ImportIssue, ParsedRow } from '../drivers-village.types';
+import type { ItemFitment } from './dv-market-models';
 
 /** An API item as the sync reads it. Unknown fields are ignored. */
 export interface MarketItem {
@@ -154,13 +155,16 @@ const HEADERS = mapHeaders([
  * The item as a row of the importer, stored under `sourceCode` (the position's
  * code_1c: the article, or `_`+1C code). `fallbackPrice` stands in for an item
  * without a price — the stored price, so that only the quantity syncs.
- * Vehicles are not read here (a create gets none until the 1C model table).
+ * `fitment` (dv-market-models) — for a create only: a mapped model becomes the
+ * row's vehicle cells, resolved by the file's vehicle mapper; anything else
+ * leaves the row without vehicles, reported.
  */
 export function itemRow(
   item: MarketItem,
   line: number,
   sourceCode: string,
   fallbackPrice: string | null = null,
+  fitment: ItemFitment = { kind: 'none' },
 ): { row: ParsedRow | null; issues: ImportIssue[] } {
   const issues: ImportIssue[] = [];
   const warn = (code: string, field: string, message: string) =>
@@ -187,9 +191,23 @@ export function itemRow(
     );
   const price =
     item.price !== null ? priceCell(item.price) : (fallbackPrice ?? '');
+  if (fitment.kind === 'unknown')
+    warn(
+      'unknown_1c_model',
+      'vehicleModel',
+      `1C model "${fitment.model ?? ''}" (${fitment.modelId}) is not in the 1C model table: created without vehicles`,
+    );
+  if (fitment.kind === 'declined')
+    warn(
+      'model_not_mapped',
+      'vehicleModel',
+      `1C model "${item.model ?? ''}" has no vehicle by decision (${fitment.reason}): created without vehicles`,
+    );
+  const [make, model] =
+    fitment.kind === 'mapped' ? [fitment.make, fitment.model] : ['', ''];
   const quantity = item.quantity <= 0 ? '0' : round3(item.quantity).toFixed(3);
   const parsed = parseRow(
-    [sourceCode, item.name, quantity, item.unit, price, '', ''],
+    [sourceCode, item.name, quantity, item.unit, price, make, model],
     line,
     HEADERS,
     'decimal-comma',

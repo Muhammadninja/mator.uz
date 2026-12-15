@@ -24,8 +24,13 @@ export interface MarketRowReport extends RowReport {
   article: string;
   name: string;
   group: string | null;
-  /** 1C's model, for the model table to come; never written yet. */
+  /** 1C's model name, as the API gives it. */
   model: string | null;
+  /**
+   * A new position only: the vehicles it is created with, 'Make|Model' or
+   * 'Make|*' (dv-market-models; empty when none).
+   */
+  vehicles?: string[];
   /** How the item found its position. */
   link?: 'linked' | 'article' | 'code' | 'new';
   skip?: MarketSkip;
@@ -96,6 +101,11 @@ export interface MarketSyncReport {
     inStock: number;
   }[];
   invalidItems: { id: string | null; code: string | null; reason: string }[];
+  /**
+   * 1C model GUIDs no entry of the 1C model table covers (dv-market-models),
+   * over every part in scope: add them to the table.
+   */
+  unknownModels: { modelId: string; model: string | null; items: number }[];
   projectionFailures: ImportReport['projectionFailures'];
   /**
    * Every part in scope, in API order — except new items out of stock, which
@@ -163,6 +173,7 @@ export function emptyMarketReport(
     },
     groups: [],
     invalidItems: [],
+    unknownModels: [],
     projectionFailures: [],
     rows: [],
   };

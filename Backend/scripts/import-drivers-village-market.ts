@@ -122,6 +122,10 @@ function printSummary(report: MarketSyncReport, files: string[]): void {
   console.log(
     `Gone from the 1C list (linked): ${v.gone}, in stock → 0: ${v.toZero}, guard allows ${v.allowed}${v.guardTripped ? ' — GUARD TRIPPED: nothing zeroed; check rows[].heldByGuard, then re-run with --max-vanished=' + v.toZero : ''}`,
   );
+  if (report.unknownModels.length)
+    console.log(
+      `1C model GUIDs not in the model table (dv-market-models.ts), created without vehicles: ${report.unknownModels.map((u) => `${u.model ?? '?'} (${u.modelId}) ×${u.items}`).join('; ')}`,
+    );
   const review = report.rows.filter(
     (r) => r.skip && r.skip !== 'file_owned_make',
   );
