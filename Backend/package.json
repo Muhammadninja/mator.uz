@@ -104,7 +104,7 @@
     "tdl": "8.1.0",
     "telegraf": "4.16.3",
     "ulid": "^3.0.2",
-    "ws": "^8.21.0"
+    "ws": "^8.23.2"
   },
   "devDependencies": {
     "@eslint/eslintrc": "^3.2.0",
@@ -137,7 +137,11 @@
   },
   "overrides": {
     "@prisma/config": {
-      "deepmerge-ts": "^8.0.2"
+      "deepmerge-ts": "^8.0.2",
+      "effect": "^3.22.6"
+    },
+    "@nestjs/platform-ws": {
+      "ws": "$ws"
     }
   },
   "jest": {
