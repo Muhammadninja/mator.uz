@@ -184,6 +184,25 @@ describe('DriversVillagePhotoService.resolvePosition', () => {
     expect(outcome(await svc.resolvePosition('12605566PMC'))).toBeNull();
   });
 
+  it('a position the market API owns is found by its 1C item code too, exactly', async () => {
+    const { world, svc } = setup();
+    world.addDvPosition({
+      stockId: 501,
+      productId: 101,
+      code: '69401119745222',
+      title: 'Промывка двигателя',
+    });
+    world.state.stocks.at(-1)!.sourceItemCode = '00-00044068';
+    expect(outcome(await svc.resolvePosition('00-00044068'))).toBe(
+      '69401119745222',
+    );
+    expect(outcome(await svc.resolvePosition('69401119745222'))).toBe(
+      '69401119745222',
+    );
+    expect(outcome(await svc.resolvePosition('00-00044069'))).toBeNull();
+    expect(world.writes).toEqual([]);
+  });
+
   it('the exact code wins over its 8-digit key', async () => {
     const { world, svc } = setup();
     world.addDvPosition({

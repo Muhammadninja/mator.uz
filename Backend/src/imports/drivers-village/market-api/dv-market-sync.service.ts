@@ -1,0 +1,357 @@
+/**
+ * Driver's Village price/stock sync from the 1C market API.
+ *
+ *   API snapshot (dv-market.client) ──► validate + scope ──► link by 1C code
+ *     ──► plan against the DB ──► (dry run: report) / (import: the same
+ *     batched writes and projection as the file import — drivers-village-writer)
+ *
+ * The API is the owner of what it is linked to (owner decision 2026-12-15): a
+ * linked position's price and quantity come from here only, and the file
+ * import leaves them alone. The file keeps everything the API does not own —
+ * the groups and makes whose stock the API does not count (dv-market.items).
+ *
+ * Guarantees, on top of the file import's (drivers-village-import.service):
+ *   • The key is the 1C item code. A stored position is linked to it once
+ *     (dv-market.linker); anything that is not exactly one position is left
+ *     out and reported, never guessed.
+ *   • A linked position gets its price and quantity only — never its name,
+ *     numbers, unit, vehicles, category or photos. The price is UZS as 1C
+ *     gives it (no ×1000); a fraction of a unit is rounded down, a negative
+ *     count is 0. An item without a price keeps the stored price.
+ *   • A new item is created only when it is in stock, unclassified and without
+ *     vehicles (until the 1C model table), under its article or `_`+1C code.
+ *   • Cars, the basket and furniture are never read as parts.
+ *   • Dry run: every read and plan step runs; no write method is called.
+ *   • Nothing is zeroed for being absent from the API, and nothing is ever
+ *     sent to 1C.
+ */
+import {
+  DRIVERS_VILLAGE_CATALOG_SELLER_ID,
+  IMPORT_LIMITS,
+} from '../drivers-village.constants';
+import { checkEnvironment } from '../drivers-village-environment';
+import type { StockProjector } from '../drivers-village-import.service';
+import {
+  buildCreate,
+  planProjectionRepair,
+  planStockSync,
+} from '../drivers-village.planner';
+import type {
+  DriversVillageStore,
+  SourceIndexEntry,
+} from '../drivers-village.store';
+import type { ExistingPosition, RowPlan } from '../drivers-village.types';
+import { writePlans } from '../drivers-village-writer';
+import type { MarketSnapshot } from './dv-market.client';
+import {
+  FILE_OWNED_MAKES,
+  itemQuantity,
+  itemRow,
+  itemScope,
+  validateItem,
+  type MarketItem,
+} from './dv-market.items';
+import { resolveLinks, type LinkDecision } from './dv-market.linker';
+import {
+  emptyMarketReport,
+  type MarketRowReport,
+  type MarketSkip,
+  type MarketSyncReport,
+} from './dv-market.report';
+
+export interface MarketSyncOptions {
+  dryRun: boolean;
+  /** The API host, for the report. */
+  source: string;
+  /** Defaults to 'drivers-village'. Only tests pass anything else. */
+  catalogSellerId?: string;
+  batchSize?: number;
+}
+
+const NO_VEHICLES = { models: [], makes: [] };
+
+export class DriversVillageMarketSyncService {
+  constructor(
+    private readonly store: DriversVillageStore,
+    private readonly projector: StockProjector,
+    private readonly log: (message: string) => void = () => undefined,
+  ) {}
+
+  async run(
+    snapshot: MarketSnapshot,
+    options: MarketSyncOptions,
+  ): Promise<MarketSyncReport> {
+    const startedAt = new Date();
+    const catalogSellerId =
+      options.catalogSellerId ?? DRIVERS_VILLAGE_CATALOG_SELLER_ID;
+    const report = emptyMarketReport(
+      options.dryRun,
+      options.source,
+      catalogSellerId,
+      startedAt,
+    );
+    const finish = () => {
+      const finishedAt = new Date();
+      report.meta.finishedAt = finishedAt.toISOString();
+      report.meta.durationMs = finishedAt.getTime() - startedAt.getTime();
+      return report;
+    };
+    report.meta.fetchedAt = snapshot.fetchedAt.toISOString();
+    report.meta.pages = snapshot.pages;
+
+    // ── 1. Validate and scope ────────────────────────────────────────────────
+    const valid: { item: MarketItem; line: number }[] = [];
+    snapshot.items.forEach((raw, i) => {
+      const v = validateItem(raw);
+      if (v.ok) valid.push({ item: v.item, line: i + 1 });
+      else
+        report.invalidItems.push({ id: v.id, code: v.code, reason: v.reason });
+    });
+    const s = report.summary;
+    s.items = snapshot.items.length;
+    s.invalidItems = report.invalidItems.length;
+    report.groups = groupSummary(valid.map((v) => v.item));
+    const inScope = valid.filter((v) => itemScope(v.item) === 'part');
+    s.notParts = valid.filter((v) => itemScope(v.item) === 'not_a_part').length;
+    s.fileOwnedGroup = valid.filter(
+      (v) => itemScope(v.item) === 'file_owned',
+    ).length;
+    s.partsInScope = inScope.length;
+    // A count can only include a sale made before 1C refreshed the item.
+    const snapshotAt =
+      earliest(valid.map((v) => v.item.updatedAt)) ?? snapshot.fetchedAt;
+    report.meta.snapshotAt = snapshotAt.toISOString();
+
+    // ── 2. Environment and link ──────────────────────────────────────────────
+    const env = await checkEnvironment(this.store, catalogSellerId);
+    const { catalogSeller, linked } = env;
+    report.environment = {
+      catalogSeller,
+      linkedSellerId: linked?.id ?? null,
+      linkedSellerStatus: linked?.status ?? null,
+      linkedSellerType: linked?.sellerType ?? null,
+      issues: env.issues,
+    };
+    const index: SourceIndexEntry[] = linked
+      ? await this.store.loadSourceIndex(linked.id)
+      : [];
+    const decisions = resolveLinks(
+      inScope.map((v) => v.item),
+      valid.map((v) => v.item),
+      index,
+    );
+    const stored = linked
+      ? await this.store.loadPositions(
+          linked.id,
+          decisions.flatMap((d) =>
+            d.kind === 'link' || d.kind === 'linked' ? [d.sourceCode] : [],
+          ),
+        )
+      : new Map<string, ExistingPosition>();
+
+    // ── 3. Plan ──────────────────────────────────────────────────────────────
+    const plans: RowPlan[] = [];
+    const rows = new Map<number, MarketRowReport>();
+    inScope.forEach(({ item, line }, i) => {
+      const planned = this.plan(item, line, decisions[i], stored);
+      if (!planned) {
+        s.skipped.not_in_stock += 1;
+        return;
+      }
+      rows.set(line, planned.row);
+      if (planned.plan) plans.push(planned.plan);
+    });
+    report.rows = [...rows.values()];
+    for (const r of report.rows) {
+      if (r.skip) s.skipped[r.skip] += 1;
+      else if (r.outcome === 'rejected') s.rejected += 1;
+      else if (r.outcome === 'create') s.toCreate += 1;
+      else if (r.outcome === 'update') s.toUpdate += 1;
+      else s.unchanged += 1;
+      if (!r.skip && r.outcome !== 'rejected') {
+        if (r.link === 'linked') s.alreadyLinked += 1;
+        if (r.link === 'article') s.toLinkByArticle += 1;
+        if (r.link === 'code') s.toLinkByCode += 1;
+      }
+      if (r.changes.includes('price')) s.withPriceChange += 1;
+      if (r.changes.includes('quantity')) s.withQuantityChange += 1;
+    }
+
+    if (options.dryRun) return finish();
+
+    // ── 4. Write ─────────────────────────────────────────────────────────────
+    const setupErrors = env.issues.filter((i) => i.severity === 'error');
+    if (!catalogSeller || !linked || setupErrors.length > 0) {
+      report.meta.aborted = true;
+      report.meta.abortReason = `Setup error — nothing was written: ${setupErrors.map((i) => i.message).join(' ')}`;
+      return finish();
+    }
+    await writePlans(
+      { store: this.store, projector: this.projector, log: this.log },
+      report,
+      plans,
+      linked.id,
+      rows,
+      options.batchSize ?? IMPORT_LIMITS.batchSize,
+      { at: snapshotAt, ref: `1C market API (${options.source})` },
+    );
+    return finish();
+  }
+
+  /** One item in scope; null for a new item out of stock (counted only). */
+  private plan(
+    item: MarketItem,
+    line: number,
+    decision: LinkDecision,
+    stored: Map<string, ExistingPosition>,
+  ): { row: MarketRowReport; plan: RowPlan | null } | null {
+    const row: MarketRowReport = {
+      line,
+      code1c: decision.kind === 'skip' ? null : decision.sourceCode,
+      outcome: 'unchanged',
+      changes: [],
+      issues: [],
+      itemId: item.id,
+      itemCode: item.code,
+      article: item.article,
+      name: item.name,
+      group: item.group,
+      model: item.model,
+    };
+    const skip = (reason: MarketSkip, detail: string) => {
+      row.skip = reason;
+      row.skipDetail = detail;
+      return { row, plan: null };
+    };
+    if (decision.kind === 'skip') return skip(decision.reason, decision.detail);
+
+    if (decision.kind === 'create') {
+      if (itemQuantity(item) <= 0) return null;
+      if (item.price === null)
+        return skip('no_price', 'a new item without a price in 1C');
+      row.link = 'new';
+      const parsed = itemRow(item, line, decision.sourceCode);
+      row.issues = parsed.issues;
+      if (!parsed.row) {
+        row.outcome = 'rejected';
+        return { row, plan: null };
+      }
+      row.outcome = 'create';
+      row.price = trace(parsed.row, null);
+      row.quantity = { from: null, to: parsed.row.quantity };
+      row.partNumber = { from: null, to: parsed.row.sourcePartNumber };
+      return {
+        row,
+        plan: {
+          row: parsed.row,
+          action: 'create',
+          write: {
+            ...buildCreate(parsed.row, NO_VEHICLES),
+            itemCode: item.code,
+          },
+          changes: [],
+          existing: null,
+        },
+      };
+    }
+
+    const prev = stored.get(decision.sourceCode);
+    if (!prev)
+      return skip(
+        'ambiguous_position',
+        `position ${decision.sourceCode} was not found when planning — run again`,
+      );
+    row.link = decision.kind === 'linked' ? 'linked' : decision.via;
+    if (decision.kind === 'link') {
+      const make = fileOwnedMake(prev);
+      if (make)
+        return skip(
+          'file_owned_make',
+          `position ${prev.sourceCode} is fitted to ${make}, which the 1C file keeps`,
+        );
+    }
+    const parsed = itemRow(item, line, decision.sourceCode, prev.priceUzs);
+    row.issues = parsed.issues;
+    if (!parsed.row) {
+      row.outcome = 'rejected';
+      return { row, plan: null };
+    }
+    const r = parsed.row;
+    row.price = trace(r, prev.priceUzs);
+    row.quantity = { from: prev.quantity, to: r.quantity };
+    const { changes, write } = planStockSync(r, prev);
+    const repair = planProjectionRepair(r, prev, {
+      price: changes.includes('price'),
+      quantity: changes.includes('quantity'),
+    });
+    const link = decision.kind === 'link' ? item.code : undefined;
+    const sync =
+      write || link
+        ? {
+            ...(write ?? {
+              kind: 'sync' as const,
+              code1c: r.code1c,
+              stockId: prev.stockId,
+              priceUzs: null,
+              quantity: null,
+            }),
+            ...(link ? { link } : {}),
+          }
+        : null;
+    row.outcome = sync ? 'update' : 'unchanged';
+    row.changes = changes;
+    return {
+      row,
+      plan: {
+        row: r,
+        action: sync ? 'update' : 'unchanged',
+        write: sync,
+        changes,
+        existing: prev,
+        repair,
+      },
+    };
+  }
+}
+
+const trace = (
+  r: { sourcePrice: string; priceUzs: string },
+  from: string | null,
+) => ({
+  source: r.sourcePrice,
+  scaled: false,
+  from,
+  to: r.priceUzs,
+});
+
+function fileOwnedMake(p: ExistingPosition): string | null {
+  const makes = new Set(
+    [...p.makes, ...p.models.map((m) => m.split('|')[0])].map((m) =>
+      m.toLowerCase(),
+    ),
+  );
+  return FILE_OWNED_MAKES.find((m) => makes.has(m.toLowerCase())) ?? null;
+}
+
+function earliest(dates: (Date | null)[]): Date | null {
+  let out: Date | null = null;
+  for (const d of dates) if (d && (!out || d < out)) out = d;
+  return out;
+}
+
+function groupSummary(items: MarketItem[]): MarketSyncReport['groups'] {
+  const groups = new Map<string, MarketSyncReport['groups'][number]>();
+  for (const item of items) {
+    const key = item.group ?? '';
+    const g = groups.get(key) ?? {
+      group: item.group,
+      scope: itemScope(item),
+      items: 0,
+      inStock: 0,
+    };
+    g.items += 1;
+    if (itemQuantity(item) > 0) g.inStock += 1;
+    groups.set(key, g);
+  }
+  return [...groups.values()].sort((a, b) => b.items - a.items);
+}

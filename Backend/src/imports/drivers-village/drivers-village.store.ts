@@ -14,6 +14,8 @@
  * • Synchronization of a STORED position (syncStock): stocks.price_uzs and —
  *   only when the file states it — stocks.quantity. Nothing else: not the
  *   product, its name, numbers or unit, not its vehicle links.
+ * • Linking a stored position to the market API (syncStock with `link`):
+ *   stocks.source_item_code, once; a stock linked to another code is refused.
  * Never, in either case: the category (products.category_id /
  * vehicle_category_id and the main_category / vehicle_category mirrors),
  * product photos (ProductImage rows), products.image_url, description,
@@ -21,18 +23,19 @@
  * sellers, catalog_sellers, part_categories. Classification is written only by
  * the separate classification import (drivers-village-classification.store).
  */
-import {
-  PrismaClient,
-  Prisma,
-  ProductKind,
-  PartNumberType,
-} from '@prisma/client';
+import { PrismaClient, Prisma, ProductKind } from '@prisma/client';
 import { addVehicleLinks } from '../../telegram/vehicle-links';
 import { CatalogProjectionService } from '../../catalog/projection/catalog-projection.service';
 import {
   DRIVERS_VILLAGE_SOURCE_SYSTEM,
   IMPORT_LIMITS,
 } from './drivers-village.constants';
+import {
+  addMakeLinks,
+  numberLabels,
+  refuseLinkedItem,
+  stockKey,
+} from './drivers-village-store.helpers';
 import type {
   ProjectionPending,
   BatchWrite,
@@ -41,6 +44,13 @@ import type {
   StockSync,
   VehicleReference,
 } from './drivers-village.types';
+
+export {
+  addMakeLinks,
+  itemKey,
+  numberLabels,
+  stockKey,
+} from './drivers-village-store.helpers';
 
 export interface CatalogSellerRef {
   id: string;
@@ -66,7 +76,15 @@ export const REQUIRED_MIGRATIONS = [
   '20260923000000_drivers_village_1c_import',
   '20261009000000_drivers_village_source_part_number',
   '20261108000100_stock_projection_pending',
+  '20261205000000_stock_source_item_code',
 ] as const;
+
+/** One imported position, as the market API sync links it. */
+export interface SourceIndexEntry {
+  stockId: number;
+  sourceCode: string;
+  itemCode: string | null;
+}
 
 export interface DriversVillageStore {
   /** False when the database predates REQUIRED_MIGRATIONS. Read-only check. */
@@ -83,6 +101,8 @@ export interface DriversVillageStore {
   ): Promise<Map<string, ExistingPosition>>;
   /** Every code_1c this seller has in the database (to report file gaps). */
   loadAllSourceCodes(sellerId: number): Promise<string[]>;
+  /** Every imported position of this seller with its link, if any. Read-only. */
+  loadSourceIndex(sellerId: number): Promise<SourceIndexEntry[]>;
   /** Write one batch atomically: all positions or none. */
   applyBatch(
     sellerId: number,
@@ -97,24 +117,6 @@ export interface DriversVillageStore {
   ): Promise<void>;
 }
 
-/** Derive the legacy label + flags from the labeled number lists. */
-export function numberLabels(
-  gm: string[],
-  oem: string[],
-): {
-  partNumberType: PartNumberType;
-  isGm: boolean;
-  isOem: boolean;
-} {
-  const partNumberType =
-    gm.length > 0 && oem.length === 0
-      ? PartNumberType.GM
-      : oem.length > 0 && gm.length === 0
-        ? PartNumberType.OEM
-        : PartNumberType.UNKNOWN;
-  return { partNumberType, isGm: gm.length > 0, isOem: oem.length > 0 };
-}
-
 const LOOKUP_CHUNK = 1000;
 
 export class PrismaDriversVillageStore implements DriversVillageStore {
@@ -124,10 +126,10 @@ export class PrismaDriversVillageStore implements DriversVillageStore {
     const rows = await this.prisma.$queryRaw<{ n: bigint }[]>`
       SELECT count(*) AS n FROM information_schema.columns
       WHERE table_schema = current_schema()
-        AND ((table_name = 'stocks' AND column_name IN ('source_system', 'source_code', 'unit'))
+        AND ((table_name = 'stocks' AND column_name IN ('source_system', 'source_code', 'unit', 'source_item_code'))
           OR (table_name = 'sellers' AND column_name = 'catalog_seller_id')
           OR (table_name = 'products' AND column_name IN ('gm_numbers', 'oem_numbers', 'source_part_number')))`;
-    return Number(rows[0]?.n ?? 0) === 7;
+    return Number(rows[0]?.n ?? 0) === 8;
   }
 
   findCatalogSeller(id: string): Promise<CatalogSellerRef | null> {
@@ -175,6 +177,7 @@ export class PrismaDriversVillageStore implements DriversVillageStore {
         select: {
           id: true,
           sourceCode: true,
+          sourceItemCode: true,
           priceUzs: true,
           quantity: true,
           unit: true,
@@ -232,6 +235,7 @@ export class PrismaDriversVillageStore implements DriversVillageStore {
           stockId: s.id,
           productId: s.productId,
           sourceCode: s.sourceCode,
+          itemCode: s.sourceItemCode,
           priceUzs: s.priceUzs.toFixed(2),
           quantity: s.quantity,
           unit: s.unit,
@@ -268,6 +272,24 @@ export class PrismaDriversVillageStore implements DriversVillageStore {
       select: { sourceCode: true },
     });
     return rows.map((r) => r.sourceCode).filter((c): c is string => !!c);
+  }
+
+  async loadSourceIndex(sellerId: number): Promise<SourceIndexEntry[]> {
+    const rows = await this.prisma.stock.findMany({
+      where: { sellerId, sourceSystem: DRIVERS_VILLAGE_SOURCE_SYSTEM },
+      select: { id: true, sourceCode: true, sourceItemCode: true },
+    });
+    return rows.flatMap((r) =>
+      r.sourceCode
+        ? [
+            {
+              stockId: r.id,
+              sourceCode: r.sourceCode,
+              itemCode: r.sourceItemCode,
+            },
+          ]
+        : [],
+    );
   }
 
   // Raw, so that updated_at stays as the stock write left it: settling a marker
@@ -314,15 +336,6 @@ export function writePosition(
     : syncStock(tx, sellerId, w);
 }
 
-/** The unique key of a position: (seller, DRIVERS_VILLAGE_1C, code_1c). */
-export const stockKey = (sellerId: number, code1c: string) => ({
-  sellerId_sourceSystem_sourceCode: {
-    sellerId,
-    sourceSystem: DRIVERS_VILLAGE_SOURCE_SYSTEM,
-    sourceCode: code1c,
-  },
-});
-
 /**
  * Initial creation of a position: product, its fitment links, stock. Refuses
  * (and so rolls the batch back) when the code already has a position — one
@@ -341,6 +354,8 @@ async function createPosition(
     throw new Error(
       `code_1c "${w.code1c}" already has a position (stock ${existing.id}) that appeared after planning — re-run the import`,
     );
+  if (w.itemCode !== undefined)
+    await refuseLinkedItem(tx, sellerId, w.itemCode);
 
   // gmNumber stays NULL: it is the Telegram upsert key, so an imported product
   // can never be matched (and overwritten) by a wizard listing. No category
@@ -367,6 +382,7 @@ async function createPosition(
       sellerId,
       sourceSystem: DRIVERS_VILLAGE_SOURCE_SYSTEM,
       sourceCode: w.code1c,
+      ...(w.itemCode === undefined ? {} : { sourceItemCode: w.itemCode }),
       productId,
       priceUzs: new Prisma.Decimal(w.priceUzs),
       ...(w.quantity === null ? {} : { quantity: w.quantity }),
@@ -390,12 +406,20 @@ async function syncStock(
 ): Promise<WrittenPosition> {
   const stock = await tx.stock.findUnique({
     where: stockKey(sellerId, w.code1c),
-    select: { id: true, productId: true },
+    select: { id: true, productId: true, sourceItemCode: true },
   });
   if (!stock || stock.id !== w.stockId)
     throw new Error(
       `the position of code_1c "${w.code1c}" (stock ${w.stockId}) changed after planning — re-run the import`,
     );
+  if (w.link !== undefined) {
+    if (stock.sourceItemCode !== null && stock.sourceItemCode !== w.link)
+      throw new Error(
+        `the position of code_1c "${w.code1c}" (stock ${stock.id}) is already linked to 1C item "${stock.sourceItemCode}", not "${w.link}" — re-run the sync`,
+      );
+    if (stock.sourceItemCode === null)
+      await refuseLinkedItem(tx, sellerId, w.link);
+  }
   await tx.stock.update({
     where: { id: stock.id },
     data: {
@@ -403,6 +427,7 @@ async function syncStock(
         ? {}
         : { priceUzs: new Prisma.Decimal(w.priceUzs) }),
       ...(w.quantity === null ? {} : { quantity: w.quantity }),
+      ...(w.link === undefined ? {} : { sourceItemCode: w.link }),
       ...(w.pending
         ? { projectionPending: w.pending as unknown as Prisma.InputJsonValue }
         : {}),
@@ -415,27 +440,6 @@ async function syncStock(
     productId: stock.productId,
     created: false,
   };
-}
-
-/** ADD make-wide links (part_makes), never removing one. Idempotent. */
-export async function addMakeLinks(
-  tx: Prisma.TransactionClient,
-  productId: number,
-  makes: string[],
-): Promise<void> {
-  for (const make of makes) {
-    const brand = await tx.brand.upsert({
-      where: { name: make },
-      update: {},
-      create: { name: make },
-      select: { id: true },
-    });
-    await tx.partMake.upsert({
-      where: { partId_brandId: { partId: productId, brandId: brand.id } },
-      update: {},
-      create: { partId: productId, brandId: brand.id },
-    });
-  }
 }
 
 /**

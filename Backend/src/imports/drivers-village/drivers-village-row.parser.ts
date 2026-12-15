@@ -15,6 +15,7 @@ import {
   PRICE_IN_THOUSANDS_BELOW,
 } from './drivers-village.constants';
 import {
+  exactSourcePrice,
   normalizeSourcePrice,
   parseDecimal,
   type NumberFormat,
@@ -149,6 +150,13 @@ const UNIT_CODES: Readonly<Record<string, StockUnit>> = {
 };
 
 /**
+ * Which price rule reads the price cell: 'file' = the 1C export's
+ * (normalizeSourcePrice, below 1000 → ×1000), 'exact' = the market API's
+ * (exactSourcePrice, UZS as given).
+ */
+export type PriceRule = 'file' | 'exact';
+
+/**
  * `numberFormat` is the export's (see NumberFormat): the price and the
  * quantity cells are read in it, never guessed per cell.
  */
@@ -157,6 +165,7 @@ export function parseRow(
   line: number,
   headers: HeaderMap,
   numberFormat: NumberFormat = 'decimal-comma',
+  priceRule: PriceRule = 'file',
 ): RowResult {
   const get = (f: Field): string => {
     const i = headers.index[f];
@@ -227,7 +236,10 @@ export function parseRow(
   // An invalid price rejects the row, so the price already stored for the
   // position is left exactly as it is.
   const sourcePrice = get('price').trim();
-  const price = normalizeSourcePrice(sourcePrice, numberFormat);
+  const price =
+    priceRule === 'exact'
+      ? exactSourcePrice(sourcePrice, numberFormat)
+      : normalizeSourcePrice(sourcePrice, numberFormat);
   if (!price.ok)
     err(
       'invalid_price',
@@ -240,7 +252,9 @@ export function parseRow(
     warn(
       'price_below_1000_uzs',
       'price',
-      `price "${sourcePrice}" is below 1 even in thousands: imported as ${price.priceUzs} UZS — check the export`,
+      priceRule === 'exact'
+        ? `price ${price.priceUzs} UZS is below 1000 — imported as given; check it in 1C`
+        : `price "${sourcePrice}" is below 1 even in thousands: imported as ${price.priceUzs} UZS — check the export`,
     );
 
   const sourceUnit = get('unit').trim();

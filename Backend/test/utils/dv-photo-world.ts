@@ -28,6 +28,8 @@ export interface WStock {
   productId: number;
   sourceSystem: string | null;
   sourceCode: string | null;
+  /** stocks.source_item_code — the market API link; absent = NULL. */
+  sourceItemCode?: string | null;
   priceUzs: string;
   quantity: number;
   unit: string | null;
@@ -228,10 +230,16 @@ export class FakePrisma {
               sourceSystem: string;
               sourceCode: string;
             };
+            sellerId_sourceSystem_sourceItemCode?: {
+              sellerId: number;
+              sourceSystem: string;
+              sourceItemCode: string;
+            };
           };
         }) => {
           read('stock', where);
           const k = where.sellerId_sourceSystem_sourceCode;
+          const ik = where.sellerId_sourceSystem_sourceItemCode;
           const st = k
             ? s().stocks.find(
                 (x) =>
@@ -239,7 +247,14 @@ export class FakePrisma {
                   x.sourceSystem === k.sourceSystem &&
                   x.sourceCode === k.sourceCode,
               )
-            : s().stocks.find((x) => x.id === where.id);
+            : ik
+              ? s().stocks.find(
+                  (x) =>
+                    x.sellerId === ik.sellerId &&
+                    x.sourceSystem === ik.sourceSystem &&
+                    (x.sourceItemCode ?? null) === ik.sourceItemCode,
+                )
+              : s().stocks.find((x) => x.id === where.id);
           return st ? withProduct(st) : null;
         },
         findMany: async ({

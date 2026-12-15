@@ -62,6 +62,8 @@ export interface FakeStock {
   productId: number;
   sourceSystem: string | null;
   sourceCode: string | null;
+  /** stocks.source_item_code: the market API link; absent = NULL. */
+  sourceItemCode?: string | null;
   priceUzs: string;
   quantity: number;
   unit: string | null;
@@ -141,22 +143,37 @@ export class FakeDb {
           where,
         }: {
           where: {
-            sellerId_sourceSystem_sourceCode: {
+            sellerId_sourceSystem_sourceCode?: {
               sellerId: number;
               sourceSystem: string;
               sourceCode: string;
             };
+            sellerId_sourceSystem_sourceItemCode?: {
+              sellerId: number;
+              sourceSystem: string;
+              sourceItemCode: string;
+            };
           };
         }) => {
           log('stock.findUnique');
-          const k = where.sellerId_sourceSystem_sourceCode;
+          const byCode = where.sellerId_sourceSystem_sourceCode;
+          const byItem = where.sellerId_sourceSystem_sourceItemCode;
+          const k = (byCode ?? byItem)!;
           const st = s().stocks.find(
             (x) =>
               x.sellerId === k.sellerId &&
               x.sourceSystem === k.sourceSystem &&
-              x.sourceCode === k.sourceCode,
+              (byCode
+                ? x.sourceCode === byCode.sourceCode
+                : (x.sourceItemCode ?? null) === byItem!.sourceItemCode),
           );
-          return st ? { id: st.id, productId: st.productId } : null;
+          return st
+            ? {
+                id: st.id,
+                productId: st.productId,
+                sourceItemCode: st.sourceItemCode ?? null,
+              }
+            : null;
         },
         create: async ({ data }: { data: Record<string, unknown> }) => {
           log('stock.create');
@@ -170,12 +187,27 @@ export class FakeDb {
             throw new Error(
               'Unique constraint failed: stocks_seller_id_source_system_source_code_key',
             );
+          if (
+            data.sourceItemCode !== undefined &&
+            s().stocks.some(
+              (x) =>
+                x.sellerId === data.sellerId &&
+                x.sourceSystem === data.sourceSystem &&
+                x.sourceItemCode === data.sourceItemCode,
+            )
+          )
+            throw new Error(
+              'Unique constraint failed: stocks_seller_id_source_system_source_item_code_key',
+            );
           const row: FakeStock = {
             id: this.next(),
             sellerId: data.sellerId as number,
             productId: data.productId as number,
             sourceSystem: data.sourceSystem as string,
             sourceCode: data.sourceCode as string,
+            ...(data.sourceItemCode === undefined
+              ? {}
+              : { sourceItemCode: data.sourceItemCode as string }),
             priceUzs: str(data.priceUzs),
             // The column default, as the database applies it (DEFAULT 1).
             quantity: (data.quantity as number | undefined) ?? 1,
@@ -206,6 +238,19 @@ export class FakeDb {
           )
             throw new Error(
               'Unique constraint failed: stocks_seller_id_source_system_source_code_key',
+            );
+          if (
+            data.sourceItemCode !== undefined &&
+            s().stocks.some(
+              (x) =>
+                x.id !== st.id &&
+                x.sellerId === st.sellerId &&
+                x.sourceSystem === st.sourceSystem &&
+                x.sourceItemCode === data.sourceItemCode,
+            )
+          )
+            throw new Error(
+              'Unique constraint failed: stocks_seller_id_source_system_source_item_code_key',
             );
           // Like an UPDATE: only the columns the write names change.
           Object.assign(st, {
@@ -417,6 +462,7 @@ export class FakeDriversVillageStore implements DriversVillageStore {
         stockId: s.id,
         productId: p.id,
         sourceCode: s.sourceCode,
+        itemCode: s.sourceItemCode ?? null,
         priceUzs: s.priceUzs,
         quantity: s.quantity,
         unit: s.unit,
@@ -450,6 +496,16 @@ export class FakeDriversVillageStore implements DriversVillageStore {
     return this.db.state.stocks
       .filter((s) => s.sellerId === sellerId && s.sourceCode)
       .map((s) => s.sourceCode as string);
+  }
+
+  async loadSourceIndex(sellerId: number) {
+    return this.db.state.stocks
+      .filter((s) => s.sellerId === sellerId && s.sourceCode)
+      .map((s) => ({
+        stockId: s.id,
+        sourceCode: s.sourceCode as string,
+        itemCode: s.sourceItemCode ?? null,
+      }));
   }
 
   /** Atomic like a real transaction: any failure restores the prior state. */

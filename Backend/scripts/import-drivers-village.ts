@@ -150,6 +150,7 @@ function printSummary(report: ImportReport, files: string[]): void {
     'Look-alike product groups (not merged)': s.lookAlikeGroups,
     'DB positions not in this file (untouched)': s.positionsNotInFile,
     'Rows without quantity (new → 1, existing → kept)': s.rowsWithoutQuantity,
+    'Rows owned by the 1C market API (left alone)': s.rowsOwnedByMarketApi,
   });
   const v = report.vehicles;
   console.log(

@@ -46,6 +46,9 @@
  *     the result is written to Stock.priceUzs and projected to
  *     CatalogPart.priceUzs — no markup, no rounding. A stored price is never
  *     an input, so re-importing a file cannot scale a price twice.
+ *   • The market API owns what it is linked to: a position with a 1C item code
+ *     (stocks.source_item_code) is never written by a file — its price and
+ *     quantity come from the market API sync only (market-api/).
  *   • Absence is not deletion: positions missing from a file are listed, never
  *     changed, zeroed or deleted.
  */
@@ -73,7 +76,6 @@ import {
   isUnclassified,
   planProjectionRepair,
   planStockSync,
-  projectionDrift,
   resolveDuplicateCodes,
   type SourceLine,
 } from './drivers-village.planner';
@@ -83,14 +85,13 @@ import type {
   VehicleMappingSummary,
 } from './drivers-village.report';
 import { checkEnvironment } from './drivers-village-environment';
+import { writePlans } from './drivers-village-writer';
 import type { DriversVillageStore } from './drivers-village.store';
 import type { SourceFile } from '../../orders/inventory/inventory-reservation.store';
 import type {
-  BatchWrite,
   ExistingPosition,
   ExpectedLevels,
   ParsedRow,
-  ProjectionPending,
   RowPlan,
   VehicleLinks,
 } from './drivers-village.types';
@@ -296,6 +297,21 @@ export class DriversVillageImportService {
       const rr = rowReports.get(row.line)!;
       const links = codes.vehicles.get(row.code1c) ?? { models: [], makes: [] };
       const prev = existing.get(row.code1c) ?? null;
+      if (prev?.itemCode) {
+        // Linked to the market API, which alone writes its price and quantity
+        // (owner decision 2026-12-15): the file leaves the position alone.
+        rr.outcome = 'unchanged';
+        rr.owner = 'market_api';
+        report.summary.rowsOwnedByMarketApi += 1;
+        plans.push({
+          row,
+          action: 'unchanged',
+          write: null,
+          changes: [],
+          existing: null,
+        });
+        continue;
+      }
       rr.price = {
         source: row.sourcePrice,
         scaled: row.priceScaled,
@@ -394,7 +410,8 @@ export class DriversVillageImportService {
         `Setup error — nothing was written: ${setupErrors.map((i) => i.message).join(' ')}`,
       );
     }
-    await this.write(
+    await writePlans(
+      { store: this.store, projector: this.projector, log: this.log },
       report,
       plans,
       linked.id,
@@ -405,186 +422,6 @@ export class DriversVillageImportService {
         : undefined,
     );
     return finish();
-  }
-
-  private async write(
-    report: ImportReport,
-    plans: RowPlan[],
-    sellerId: number,
-    rows: Map<number, RowReport>,
-    batchSize: number,
-    source?: SourceFile,
-  ): Promise<void> {
-    const written = {
-      created: 0,
-      updated: 0,
-      skippedUnchanged: 0,
-      projected: 0,
-      projectionFailures: 0,
-      projectionConflicts: plans.reduce(
-        (n, p) => n + (p.repair?.conflicts.length ?? 0),
-        0,
-      ),
-    };
-    report.summary.written = written;
-    const toWrite = plans.filter(
-      (p): p is RowPlan & { write: BatchWrite } => p.write !== null,
-    );
-    // code_1c → the stock and what its catalog part needs: `levels` for a
-    // synced stock (only the changed price/quantity), null for a full
-    // projection (a new position, or one whose part is missing).
-    const toProject = new Map<
-      string,
-      {
-        stockId: number;
-        levels: { price: boolean; quantity: boolean } | null;
-        /** A pending projection, repaired only where nobody changed the part. */
-        expected?: ExpectedLevels | null;
-        /** The stock carries a marker to settle once this has succeeded. */
-        marked?: boolean;
-        remaining?: ProjectionPending | null;
-      }
-    >();
-
-    for (const p of plans) {
-      if (p.action !== 'unchanged') continue;
-      rows.get(p.row.line)!.written = 'skipped_unchanged';
-      written.skippedUnchanged += 1;
-      if (!p.existing) continue;
-      // Resume path: a batch committed but its projection never ran, or failed
-      // partway, so Stock matches the file and the catalog part does not.
-      if (!p.existing.hasCatalogPart) {
-        toProject.set(p.row.code1c, {
-          stockId: p.existing.stockId,
-          levels: null,
-        });
-        continue;
-      }
-      if (p.repair) {
-        // A pure conflict has nothing to do until the part or the file changes.
-        if (p.repair.expected || !p.repair.remaining)
-          toProject.set(p.row.code1c, {
-            stockId: p.existing.stockId,
-            levels: { price: false, quantity: false },
-            expected: p.repair.expected,
-            marked: true,
-            remaining: p.repair.remaining,
-          });
-        continue;
-      }
-      const drift = projectionDrift(p.row, p.existing);
-      if (drift.price || drift.quantity)
-        toProject.set(p.row.code1c, {
-          stockId: p.existing.stockId,
-          levels: drift,
-        });
-    }
-    for (const p of toWrite) rows.get(p.row.line)!.written = 'not_written';
-
-    for (let i = 0; i < toWrite.length; i += batchSize) {
-      const batch = toWrite.slice(i, i + batchSize);
-      try {
-        const result = await this.store.applyBatch(
-          sellerId,
-          batch.map((p) => p.write),
-        );
-        for (const w of result) {
-          const plan = batch.find((p) => p.write.code1c === w.code1c)!;
-          rows.get(plan.row.line)!.written = w.created ? 'created' : 'updated';
-          if (w.created) written.created += 1;
-          else written.updated += 1;
-          // A column the file did not change may still be stale from a run
-          // that failed earlier, so it is repaired along with the rest.
-          const drift = plan.existing
-            ? projectionDrift(plan.row, plan.existing)
-            : { price: false, quantity: false };
-          toProject.set(w.code1c, {
-            stockId: w.stockId,
-            levels:
-              plan.write.kind === 'sync'
-                ? {
-                    price: plan.write.priceUzs !== null || drift.price,
-                    quantity: plan.write.quantity !== null || drift.quantity,
-                  }
-                : null,
-            expected: plan.repair?.expected,
-            marked: plan.write.kind === 'sync' && !!plan.write.pending,
-            remaining: plan.repair?.remaining,
-          });
-        }
-        this.log(
-          `batch ${i / batchSize + 1}: wrote ${result.length} position(s) (${i + batch.length}/${toWrite.length})`,
-        );
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        report.meta.aborted = true;
-        report.meta.abortReason = `Batch starting at position ${i + 1} failed and was rolled back: ${message}. Earlier batches are committed; re-run the same file to resume.`;
-        break;
-      }
-    }
-
-    // Project every written (or previously unprojected) stock through the one
-    // shared mapping — a synced one only in the columns it changed. A failure
-    // is recorded, not fatal: supply data is committed, and re-running the
-    // import re-projects anything missing.
-    const lineByCode = new Map(plans.map((p) => [p.row.code1c, p.row.line]));
-    // Only when there is one: every other call keeps its existing shape.
-    const sourceArg: [SourceFile] | [] = source ? [source] : [];
-    const settled: number[] = [];
-    for (const [code1c, entry] of toProject) {
-      const { stockId, levels, expected, marked, remaining } = entry;
-      const worked =
-        levels === null || levels.price || levels.quantity || !!expected;
-      try {
-        if (!levels) await this.projector.projectStock(stockId);
-        else if (levels.price || levels.quantity)
-          await this.projector.projectStockLevels(
-            stockId,
-            levels,
-            ...sourceArg,
-          );
-        const lost =
-          !!expected &&
-          !(await this.projector.repairStockLevels(
-            stockId,
-            expected,
-            ...sourceArg,
-          ));
-        if (worked) {
-          written.projected += 1;
-          rows.get(lineByCode.get(code1c)!)!.projected = true;
-        }
-        if (lost) {
-          // Changed since planning: the marker stays and the next run reports it.
-          written.projectionConflicts += 1;
-        } else if (marked && remaining) {
-          await this.store.keepProjectionPending(stockId, remaining);
-        } else if (marked) {
-          settled.push(stockId);
-        }
-      } catch (error) {
-        written.projectionFailures += 1;
-        rows.get(lineByCode.get(code1c)!)!.projected = false;
-        report.projectionFailures.push({
-          code1c,
-          stockId,
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
-    }
-    // Once, at the end. Should this fail, the next run finds the parts up to date
-    // and settles them then.
-    try {
-      await this.store.clearProjectionPending(settled);
-    } catch (error) {
-      this.log(
-        `could not clear ${settled.length} projection marker(s); the next run will: ${error instanceof Error ? error.message : String(error)}`,
-      );
-    }
-    if (written.projectionConflicts > 0)
-      this.log(
-        `${written.projectionConflicts} catalog value(s) changed by hand were kept; see projection_conflict in the report`,
-      );
   }
 
   /**
@@ -740,6 +577,7 @@ function emptyReport(
       positionsNotInFile: 0,
       existingPositionsWithPhotos: 0,
       rowsWithoutQuantity: 0,
+      rowsOwnedByMarketApi: 0,
       written: null,
     },
     vehicles: {
