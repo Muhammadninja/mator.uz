@@ -653,6 +653,11 @@ model Stock {
   // column, what the part held before, so a later repair can tell a projection that never
   // ran from a value an administrator set: see drivers-village.planner.ts. NULL otherwise.
   projectionPending Json?                  @map("projection_pending")
+  // Driver's Village: the 1C item code ("00-00044068", "БП-01067003") the market API
+  // reports this position under. Set once, when the position is linked to the API;
+  // from then on only the API sync writes its price and quantity, and the file
+  // import leaves them alone. NULL for a position the API does not own.
+  sourceItemCode    String?                @map("source_item_code") @db.VarChar(64)
   updatedAt         DateTime               @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
   product           Product                @relation(fields: [productId], references: [id], onDelete: Cascade)
   seller            Seller                 @relation(fields: [sellerId], references: [id], onDelete: Cascade)
@@ -663,6 +668,8 @@ model Stock {
   // updates this row instead of creating another. NULLs are distinct in a
   // PostgreSQL unique index, so Telegram listings (no source) never collide.
   @@unique([sellerId, sourceSystem, sourceCode])
+  // One position per 1C item: an item code links to one stock at most.
+  @@unique([sellerId, sourceSystem, sourceItemCode])
   @@index([productId])
   @@map("stocks")
 }

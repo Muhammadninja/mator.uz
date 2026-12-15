@@ -171,6 +171,11 @@ export interface ExistingPosition {
   stockId: number;
   productId: number;
   sourceCode: string;
+  /**
+   * The 1C item code the market API owns this position under, or null. When
+   * set, the API sync writes its price and quantity and the file import does not.
+   */
+  itemCode: string | null;
   priceUzs: string;
   quantity: number;
   unit: string | null;
@@ -230,6 +235,8 @@ export interface PositionWrite {
   models: { make: string; model: string }[];
   /** Canonical makes fitted make-wide, merged over the code's rows. */
   makes: string[];
+  /** Market API only: the 1C item code that owns the new position. */
+  itemCode?: string;
 }
 
 /**
@@ -248,6 +255,11 @@ export interface StockSync {
   quantity: number | null;
   /** Stored in the same transaction as the write. Absent: no catalog part yet. */
   pending?: ProjectionPending;
+  /**
+   * Market API only: link the position to this 1C item code (stocks.source_item_code)
+   * in the same write. Refused when the stock is already linked to another code.
+   */
+  link?: string;
 }
 
 export type BatchWrite = PositionWrite | StockSync;

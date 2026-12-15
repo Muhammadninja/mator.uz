@@ -555,3 +555,42 @@ Rules (`drivers-village-classification.rules.ts`):
 A classified position still cannot be paid for online until its category's fiscal
 codes are confirmed against Tasnif, see `docs/CATEGORY_ARCHITECTURE.md` §9. A position
 left on `cat_uncategorized` is refused at checkout.
+
+## 10. Market API sync (price and stock from 1C's API)
+
+1C publishes its catalog at `GET <DV_MARKET_API_URL>/autoparts` (paged, 500
+per page). `src/imports/drivers-village/market-api/` reads it and syncs the
+positions it owns; it never calls 1C's write endpoints (`stock/out`).
+
+```bash
+# Plan only (the default): reads the whole list, links, plans, writes nothing.
+DV_MARKET_API_URL=https://…/api/market npm run import:drivers-village-market
+# Write.
+DV_MARKET_API_URL=https://…/api/market npm run import:drivers-village-market -- --apply
+```
+
+`DV_MARKET_API_KEY`, when set, is sent as `X-Market-Key`; it is never printed
+or reported. `--report-dir=` sets where the JSON report and issues CSV go. A
+real run takes the same import lock as §5; exit codes as §5.
+
+- **Deploy order.** Migration `20261205000000_stock_source_item_code` (adds
+  `stocks.source_item_code`, nullable, unique per seller) BEFORE the code: the
+  file import reads the column too.
+- **One snapshot or nothing.** Every page must report the same `total`, the
+  items must add up to it and no id may repeat; otherwise nothing is planned
+  and the run exits 1 (run it again).
+- **The key is the 1C item code** (`00-00044068`, `БП-01067003`). A position
+  the file stored is linked to it once: by the article when no other API item
+  has it, or by `_`+code / the bare code. Two candidates, a position another
+  code holds, or an article shared by several items (`11111`, `12345`) are
+  never guessed: reported under `rows[].skip`, nothing written.
+- **The API owns what it is linked to** (owner decision 2026-12-15): it
+  writes the price (UZS as given — never ×1000) and the quantity (fractions
+  rounded down, a negative count as 0); the file import leaves those positions
+  alone (`rowsOwnedByMarketApi`). An item without a price keeps the stored one.
+- **The file keeps the rest**: groups whose stock the API does not count
+  (`sklad1`, SsangYong) and positions fitted to Volkswagen, Skoda or SsangYong.
+  Cars, `Корзина` and `Мебель` are never read as parts.
+- **New items** are created only when in stock, under the article (when
+  unique and free) or `_`+code, unclassified and without vehicles.
+- Nothing is zeroed for being absent from the API.

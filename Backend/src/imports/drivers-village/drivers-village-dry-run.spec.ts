@@ -101,7 +101,7 @@ function recordingPrisma(storedCodes = ['96273708', 'OLD-1']) {
           return (strings: TemplateStringsArray) => {
             calls.push('$queryRaw');
             sql.push(strings.join('?'));
-            return Promise.resolve([{ n: 7n }]);
+            return Promise.resolve([{ n: 8n }]);
           };
         if (prop.startsWith('$'))
           return () => {

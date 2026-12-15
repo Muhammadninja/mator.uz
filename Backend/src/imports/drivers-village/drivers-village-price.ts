@@ -138,3 +138,27 @@ export function normalizeSourcePrice(
     return { ok: false, reason: 'exceeds 999 999 999 999.99 UZS' };
   return { ok: true, priceUzs: price.toFixed(PRICE_SCALE), scaled };
 }
+
+/**
+ * The market API's price rule: the number IS the price in UZS (1C's retail
+ * price). Never scaled: the ×1000 of normalizeSourcePrice is a quirk of the
+ * file export only. Otherwise the same bounds — greater than 0, at most 2
+ * decimals (never rounded), at most MAX_PRICE_UZS.
+ */
+export function exactSourcePrice(
+  raw: string,
+  format: NumberFormat = 'decimal-comma',
+): SourcePrice {
+  const parsed = parseDecimal(raw, undefined, format);
+  if (!parsed.ok) return parsed;
+  const price = parsed.value;
+  if (price.isZero()) return { ok: false, reason: 'must be greater than 0' };
+  if (price.decimalPlaces() > PRICE_SCALE)
+    return {
+      ok: false,
+      reason: `more than ${PRICE_SCALE} decimal places (price_uzs holds tiyin; never rounded)`,
+    };
+  if (price.gt(MAX_PRICE_UZS))
+    return { ok: false, reason: 'exceeds 999 999 999 999.99 UZS' };
+  return { ok: true, priceUzs: price.toFixed(PRICE_SCALE), scaled: false };
+}

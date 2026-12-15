@@ -218,6 +218,23 @@ export class DriversVillagePhotoService {
     );
     if (exact) return { kind: 'found', position: exact };
 
+    // A position the 1C market API owns answers to its 1C item code as well
+    // (`1C 00-00044068`), exactly — never by any key evidence.
+    const byItem = toPosition(
+      seller.id,
+      await this.prisma.stock.findUnique({
+        where: {
+          sellerId_sourceSystem_sourceItemCode: {
+            sellerId: seller.id,
+            sourceSystem: DRIVERS_VILLAGE_SOURCE_SYSTEM,
+            sourceItemCode: code1c,
+          },
+        },
+        select: POSITION_SELECT,
+      }),
+    );
+    if (byItem) return { kind: 'found', position: byItem };
+
     const key = eightDigitKey(code1c);
     if (!key) return { kind: 'notFound' };
     const stocks = await this.prisma.stock.findMany({

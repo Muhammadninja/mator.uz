@@ -58,6 +58,11 @@ export interface RowReport {
   quantity?: { from: number | null; to: number | null };
   /** New positions only: the part number written (code_1c). */
   partNumber?: { from: string | null; to: string };
+  /**
+   * 'market_api': the position is linked to the 1C market API, which alone
+   * writes its price and quantity; nothing of the row was planned or written.
+   */
+  owner?: 'market_api';
   /** Real run only: what was actually done. */
   written?: 'created' | 'updated' | 'skipped_unchanged' | 'not_written';
   projected?: boolean;
@@ -152,6 +157,8 @@ export interface ImportReport {
     existingPositionsWithPhotos: number;
     /** Valid rows without a quantity (create → schema default 1; update → kept). */
     rowsWithoutQuantity: number;
+    /** Rows of positions the market API owns: left alone (RowReport.owner). */
+    rowsOwnedByMarketApi: number;
     written: {
       created: number;
       updated: number;
