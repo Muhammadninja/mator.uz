@@ -16,6 +16,7 @@
 import type { SourceIndexEntry } from '../drivers-village.store';
 import type {
   ExistingPosition,
+  ImportIssue,
   ParsedRow,
   StockUnit,
 } from '../drivers-village.types';
@@ -71,5 +72,28 @@ export function zeroRow(p: ExistingPosition, line: number): ParsedRow {
     oemNumbers: [],
     vehicle: { kind: 'none' },
     vehicleMappings: [],
+  };
+}
+
+/** The issue a vanished row that changes stock carries. */
+export function goneIssue(
+  row: {
+    line: number;
+    itemCode: string;
+    code1c: string | null;
+    quantity?: { from: number | null; to: number | null };
+  },
+  held: boolean,
+): ImportIssue {
+  return {
+    line: row.line,
+    code1c: row.itemCode,
+    kind: 'data',
+    severity: 'warning',
+    code: held ? 'item_gone_held_by_guard' : 'item_gone_zeroed',
+    field: 'quantity',
+    message: held
+      ? `1C item ${row.itemCode} is gone from the list; position ${row.code1c} keeps ${row.quantity?.from} — the vanished guard held all zeroings back`
+      : `1C item ${row.itemCode} is gone from the list; position ${row.code1c} goes from ${row.quantity?.from} to 0`,
   };
 }

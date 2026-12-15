@@ -44,9 +44,9 @@ describe('vanished rules', () => {
 
   it('only a linked position can vanish', () => {
     const index = [
-      { stockId: 's1', sourceCode: 'A', itemCode: '00-1' },
-      { stockId: 's2', sourceCode: 'B', itemCode: '00-2' },
-      { stockId: 's3', sourceCode: 'C', itemCode: null },
+      { stockId: 1, sourceCode: 'A', itemCode: '00-1' },
+      { stockId: 2, sourceCode: 'B', itemCode: '00-2' },
+      { stockId: 3, sourceCode: 'C', itemCode: null },
     ];
     expect(vanishedLinks(index, new Set(['00-1']))).toEqual([index[1]]);
   });

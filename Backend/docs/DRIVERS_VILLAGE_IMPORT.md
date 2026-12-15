@@ -593,7 +593,19 @@ the vanished guard held the zeroings back (below; a dry run exits `4` too).
   (`sklad1`, SsangYong) and positions fitted to Volkswagen, Skoda or SsangYong.
   Cars, `Корзина` and `Мебель` are never read as parts.
 - **New items** are created only when in stock, under the article (when
-  unique and free) or `_`+code, unclassified and without vehicles.
+  unique and free) or `_`+code, unclassified, with the vehicle of their 1C
+  model (below).
+- **1C model table** (`market-api/dv-market-models.ts`, owner decision
+  2026-12-15). Every 1C model GUID is decided by hand — the 1C tree files
+  models under other models and trims as models, so nothing is derived from
+  it. An entry names the vehicle in the file's codes (`CHEVROLET` /
+  `DAMAS-2`) and goes through the same vehicle mapper as a file row, so
+  generations collapse the same way; a trim maps to its model. `none` = no
+  vehicle by decision (a make alone, a variant whose parts differ, a model not
+  in the catalog: issue `model_not_mapped`). A GUID not in the table is
+  listed in `unknownModels` (and printed), its item created without vehicles
+  (issue `unknown_1c_model`) — add it to the table. Only NEW positions take
+  vehicles from it; a linked position's vehicles are never written.
 - **Gone from the list → 0** (owner decision 2026-12-15). A linked position
   whose 1C code is absent from the WHOLE list is set to quantity 0; price,
   card and link stay, so it comes back when 1C lists the item again. An item

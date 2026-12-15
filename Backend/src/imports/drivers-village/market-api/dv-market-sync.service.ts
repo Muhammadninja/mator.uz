@@ -18,8 +18,9 @@
  *     numbers, unit, vehicles, category or photos. The price is UZS as 1C
  *     gives it (no ×1000); a fraction of a unit is rounded down, a negative
  *     count is 0. An item without a price keeps the stored price.
- *   • A new item is created only when it is in stock, unclassified and without
- *     vehicles (until the 1C model table), under its article or `_`+1C code.
+ *   • A new item is created only when it is in stock, unclassified, under its
+ *     article or `_`+1C code, with the vehicle the 1C model table gives its
+ *     model GUID (dv-market-models) — or none, reported.
  *   • Cars, the basket and furniture are never read as parts.
  *   • Dry run: every read and plan step runs; no write method is called.
  *   • A linked position whose 1C item is gone from the whole list is zeroed
@@ -34,8 +35,10 @@ import { checkEnvironment } from '../drivers-village-environment';
 import type { StockProjector } from '../drivers-village-import.service';
 import {
   buildCreate,
+  findFitsNotInReference,
   planProjectionRepair,
   planStockSync,
+  vehicleLinks,
 } from '../drivers-village.planner';
 import type {
   DriversVillageStore,
@@ -43,8 +46,9 @@ import type {
 } from '../drivers-village.store';
 import type {
   ExistingPosition,
-  ImportIssue,
+  ParsedRow,
   RowPlan,
+  VehicleLinks,
 } from '../drivers-village.types';
 import { writePlans } from '../drivers-village-writer';
 import type { MarketSnapshot } from './dv-market.client';
@@ -57,7 +61,9 @@ import {
   type MarketItem,
 } from './dv-market.items';
 import { resolveLinks, type LinkDecision } from './dv-market.linker';
+import { itemFitment, unknownModels } from './dv-market-models';
 import {
+  goneIssue,
   listedCodes,
   vanishedAllowance,
   vanishedLinks,
@@ -83,8 +89,6 @@ export interface MarketSyncOptions {
    */
   maxVanished?: number;
 }
-
-const NO_VEHICLES = { models: [], makes: [] };
 
 export class DriversVillageMarketSyncService {
   constructor(
@@ -133,6 +137,7 @@ export class DriversVillageMarketSyncService {
       (v) => itemScope(v.item) === 'file_owned',
     ).length;
     s.partsInScope = inScope.length;
+    report.unknownModels = unknownModels(inScope.map((v) => v.item));
     // A count can only include a sale made before 1C refreshed the item.
     const snapshotAt =
       earliest(valid.map((v) => v.item.updatedAt)) ?? snapshot.fetchedAt;
@@ -168,6 +173,7 @@ export class DriversVillageMarketSyncService {
     // ── 3. Plan ──────────────────────────────────────────────────────────────
     const plans: RowPlan[] = [];
     const rows = new Map<number, MarketRowReport>();
+    const creates: { row: ParsedRow; links: VehicleLinks }[] = [];
     inScope.forEach(({ item, line }, i) => {
       const planned = this.plan(item, line, decisions[i], stored);
       if (!planned) {
@@ -176,7 +182,19 @@ export class DriversVillageMarketSyncService {
       }
       rows.set(line, planned.row);
       if (planned.plan) plans.push(planned.plan);
+      if (planned.links && planned.plan)
+        creates.push({ row: planned.plan.row, links: planned.links });
     });
+    // Fitment is written for new positions only: check those against the
+    // buyer vehicle reference, as the file import does.
+    if (creates.length) {
+      const fitCheck = findFitsNotInReference(
+        creates,
+        await this.store.loadVehicleReference(),
+      );
+      for (const issue of fitCheck.issues)
+        rows.get(issue.line!)?.issues.push(issue);
+    }
     report.rows = [...rows.values()];
     for (const r of report.rows) {
       if (r.skip) s.skipped[r.skip] += 1;
@@ -288,7 +306,11 @@ export class DriversVillageMarketSyncService {
     line: number,
     decision: LinkDecision,
     stored: Map<string, ExistingPosition>,
-  ): { row: MarketRowReport; plan: RowPlan | null } | null {
+  ): {
+    row: MarketRowReport;
+    plan: RowPlan | null;
+    links?: VehicleLinks;
+  } | null {
     const row: MarketRowReport = {
       line,
       code1c: decision.kind === 'skip' ? null : decision.sourceCode,
@@ -317,25 +339,34 @@ export class DriversVillageMarketSyncService {
       if (item.price === null)
         return skip('no_price', 'a new item without a price in 1C');
       row.link = 'new';
-      const parsed = itemRow(item, line, decision.sourceCode);
+      const parsed = itemRow(
+        item,
+        line,
+        decision.sourceCode,
+        null,
+        itemFitment(item),
+      );
       row.issues = parsed.issues;
       if (!parsed.row) {
         row.outcome = 'rejected';
         return { row, plan: null };
       }
+      const links = vehicleLinks([parsed.row]);
       row.outcome = 'create';
       row.price = trace(parsed.row, null);
       row.quantity = { from: null, to: parsed.row.quantity };
       row.partNumber = { from: null, to: parsed.row.sourcePartNumber };
+      row.vehicles = [
+        ...links.models.map((m) => `${m.make}|${m.model}`),
+        ...links.makes.map((m) => `${m}|*`),
+      ];
       return {
         row,
+        links,
         plan: {
           row: parsed.row,
           action: 'create',
-          write: {
-            ...buildCreate(parsed.row, NO_VEHICLES),
-            itemCode: item.code,
-          },
+          write: { ...buildCreate(parsed.row, links), itemCode: item.code },
           changes: [],
           existing: null,
         },
@@ -410,20 +441,6 @@ const trace = (
   from,
   to: r.priceUzs,
 });
-
-function goneIssue(row: MarketRowReport, held: boolean): ImportIssue {
-  return {
-    line: row.line,
-    code1c: row.itemCode,
-    kind: 'data',
-    severity: 'warning',
-    code: held ? 'item_gone_held_by_guard' : 'item_gone_zeroed',
-    field: 'quantity',
-    message: held
-      ? `1C item ${row.itemCode} is gone from the list; position ${row.code1c} keeps ${row.quantity?.from} — the vanished guard held all zeroings back`
-      : `1C item ${row.itemCode} is gone from the list; position ${row.code1c} goes from ${row.quantity?.from} to 0`,
-  };
-}
 
 function fileOwnedMake(p: ExistingPosition): string | null {
   const makes = new Set(
