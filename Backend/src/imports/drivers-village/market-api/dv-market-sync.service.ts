@@ -22,8 +22,9 @@
  *     vehicles (until the 1C model table), under its article or `_`+1C code.
  *   • Cars, the basket and furniture are never read as parts.
  *   • Dry run: every read and plan step runs; no write method is called.
- *   • Nothing is zeroed for being absent from the API, and nothing is ever
- *     sent to 1C.
+ *   • A linked position whose 1C item is gone from the whole list is zeroed
+ *     (dv-market-vanished.ts), unless the guard holds them all back.
+ *   • Nothing is ever sent to 1C.
  */
 import {
   DRIVERS_VILLAGE_CATALOG_SELLER_ID,
@@ -40,7 +41,11 @@ import type {
   DriversVillageStore,
   SourceIndexEntry,
 } from '../drivers-village.store';
-import type { ExistingPosition, RowPlan } from '../drivers-village.types';
+import type {
+  ExistingPosition,
+  ImportIssue,
+  RowPlan,
+} from '../drivers-village.types';
 import { writePlans } from '../drivers-village-writer';
 import type { MarketSnapshot } from './dv-market.client';
 import {
@@ -52,6 +57,12 @@ import {
   type MarketItem,
 } from './dv-market.items';
 import { resolveLinks, type LinkDecision } from './dv-market.linker';
+import {
+  listedCodes,
+  vanishedAllowance,
+  vanishedLinks,
+  zeroRow,
+} from './dv-market-vanished';
 import {
   emptyMarketReport,
   type MarketRowReport,
@@ -66,6 +77,11 @@ export interface MarketSyncOptions {
   /** Defaults to 'drivers-village'. Only tests pass anything else. */
   catalogSellerId?: string;
   batchSize?: number;
+  /**
+   * Overrides the vanished guard for this run (dv-market-vanished.ts): how
+   * many linked positions may go out of stock. For after a person checked.
+   */
+  maxVanished?: number;
 }
 
 const NO_VEHICLES = { models: [], makes: [] };
@@ -176,6 +192,74 @@ export class DriversVillageMarketSyncService {
       if (r.changes.includes('price')) s.withPriceChange += 1;
       if (r.changes.includes('quantity')) s.withQuantityChange += 1;
     }
+
+    // ── 3b. Gone from the list ───────────────────────────────────────────────
+    const gone = vanishedLinks(index, listedCodes(snapshot.items));
+    const gonePositions =
+      linked && gone.length
+        ? await this.store.loadPositions(
+            linked.id,
+            gone.map((e) => e.sourceCode),
+          )
+        : new Map<string, ExistingPosition>();
+    const zeroing: { row: MarketRowReport; plan: RowPlan }[] = [];
+    let line = snapshot.items.length;
+    for (const entry of gone) {
+      const prev = gonePositions.get(entry.sourceCode);
+      if (!prev) continue;
+      line += 1;
+      const r = zeroRow(prev, line);
+      const { changes, write } = planStockSync(r, prev);
+      zeroing.push({
+        row: {
+          line,
+          code1c: prev.sourceCode,
+          outcome: write ? 'update' : 'unchanged',
+          changes,
+          issues: [],
+          itemId: '',
+          itemCode: entry.itemCode!,
+          article: '',
+          name: prev.title,
+          group: null,
+          model: null,
+          link: 'linked',
+          vanished: true,
+          quantity: { from: prev.quantity, to: 0 },
+        },
+        plan: {
+          row: r,
+          action: write ? 'update' : 'unchanged',
+          write,
+          changes,
+          existing: prev,
+          repair: planProjectionRepair(r, prev, {
+            price: false,
+            quantity: changes.includes('quantity'),
+          }),
+        },
+      });
+    }
+    const v = s.vanished;
+    v.gone = gone.length;
+    v.toZero = zeroing.filter((z) => z.plan.write).length;
+    v.allowed = vanishedAllowance(
+      index.filter((e) => e.itemCode !== null).length,
+      options.maxVanished,
+    );
+    v.guardTripped = v.toZero > v.allowed;
+    for (const z of zeroing) {
+      if (z.plan.write) z.row.issues.push(goneIssue(z.row, v.guardTripped));
+      if (v.guardTripped && z.plan.write) {
+        z.row.outcome = 'unchanged';
+        z.row.changes = [];
+        z.row.heldByGuard = true;
+        continue;
+      }
+      rows.set(z.row.line, z.row);
+      plans.push(z.plan);
+    }
+    report.rows.push(...zeroing.map((z) => z.row));
 
     if (options.dryRun) return finish();
 
@@ -326,6 +410,20 @@ const trace = (
   from,
   to: r.priceUzs,
 });
+
+function goneIssue(row: MarketRowReport, held: boolean): ImportIssue {
+  return {
+    line: row.line,
+    code1c: row.itemCode,
+    kind: 'data',
+    severity: 'warning',
+    code: held ? 'item_gone_held_by_guard' : 'item_gone_zeroed',
+    field: 'quantity',
+    message: held
+      ? `1C item ${row.itemCode} is gone from the list; position ${row.code1c} keeps ${row.quantity?.from} — the vanished guard held all zeroings back`
+      : `1C item ${row.itemCode} is gone from the list; position ${row.code1c} goes from ${row.quantity?.from} to 0`,
+  };
+}
 
 function fileOwnedMake(p: ExistingPosition): string | null {
   const makes = new Set(

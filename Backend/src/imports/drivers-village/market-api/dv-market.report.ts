@@ -32,6 +32,10 @@ export interface MarketRowReport extends RowReport {
   skipDetail?: string;
   /** Skipped only: code_1c of the positions a person may link it to. */
   candidates?: string[];
+  /** A linked position whose 1C item is gone from the list: zeroed. */
+  vanished?: true;
+  /** …but the guard held the zeroing back (summary.vanished.guardTripped). */
+  heldByGuard?: true;
 }
 
 export interface MarketSyncReport {
@@ -72,6 +76,16 @@ export interface MarketSyncReport {
     /** Items whose row failed the importer's rules (see rows[].issues). */
     rejected: number;
     skipped: Record<MarketSkip, number>;
+    /** Linked positions whose 1C item is gone from the list. */
+    vanished: {
+      gone: number;
+      /** …of them still in stock: what the run zeroes. */
+      toZero: number;
+      /** The guard's limit for this run. */
+      allowed: number;
+      /** toZero > allowed: nothing was zeroed. */
+      guardTripped: boolean;
+    };
     written: ImportReport['summary']['written'];
   };
   /** Per 1C group: items read and how the sync treats them. */
@@ -144,6 +158,7 @@ export function emptyMarketReport(
         no_price: 0,
         file_owned_make: 0,
       },
+      vanished: { gone: 0, toZero: 0, allowed: 0, guardTripped: false },
       written: null,
     },
     groups: [],
