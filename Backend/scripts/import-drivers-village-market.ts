@@ -7,8 +7,10 @@
  * Reads GET <DV_MARKET_API_URL>/autoparts (every page; one consistent snapshot
  * or nothing), links each part to its position by the 1C item code, and syncs
  * price and quantity of the positions it owns; new in-stock items are created
- * (no category, no vehicles yet). Never calls a 1C write endpoint, never zeroes
- * a position for being absent. See src/imports/drivers-village/market-api/.
+ * (no category, no vehicles yet). A linked position whose 1C item is gone from
+ * the whole list is zeroed, unless more would go than the guard allows
+ * (max(20, 2% of linked)) — then none is. Never calls a 1C write endpoint.
+ * See src/imports/drivers-village/market-api/.
  *
  * Environment:
  *   DV_MARKET_API_URL   https://…/api/market (required)
@@ -17,12 +19,15 @@
  * Options:
  *   --apply             Write (default: dry run)
  *   --report-dir=<dir>  Where the JSON report and issues CSV go (default: cwd)
+ *   --max-vanished=<n>  Allow this many zeroings in this run (after checking
+ *                       the report's vanished rows); overrides the guard
  *
  * A real run holds the host-wide import lock (DV_IMPORT_LOCK_FILE), shared with
  * the 1C file import and the classification import.
  * Exit codes: 0 = clean, 2 = finished with rejected items or projection
  * failures, 1 = aborted (nothing or only earlier batches written), 3 = another
- * import is running; nothing was done.
+ * import is running; nothing was done, 4 = the vanished guard held every
+ * zeroing back (the rest was applied) — someone has to look.
  */
 import { PrismaClient } from '@prisma/client';
 import { mkdirSync, writeFileSync } from 'fs';
@@ -50,17 +55,29 @@ import { DriversVillageMarketSyncService } from '../src/imports/drivers-village/
 
 const TAG = '[import:drivers-village-market]';
 
-function parseArgs(argv: string[]): { apply: boolean; reportDir: string } {
+function parseArgs(argv: string[]): {
+  apply: boolean;
+  reportDir: string;
+  maxVanished?: number;
+} {
   let apply = false;
   let reportDir = process.cwd();
+  let maxVanished: number | undefined;
   for (const a of argv) {
     if (a === '--apply') apply = true;
     else if (a.startsWith('--report-dir='))
       reportDir = a.slice('--report-dir='.length);
-    else fail(`Unknown option ${a}`);
+    else if (a.startsWith('--max-vanished=')) {
+      maxVanished = Number(a.slice('--max-vanished='.length));
+      if (!Number.isSafeInteger(maxVanished) || maxVanished < 0)
+        fail('--max-vanished must be a whole number ≥ 0');
+    } else fail(`Unknown option ${a}`);
   }
-  return { apply, reportDir: resolve(reportDir) };
+  return { apply, reportDir: resolve(reportDir), maxVanished };
 }
+
+/** The vanished guard held the zeroings back. */
+const VANISHED_GUARD_EXIT_CODE = 4;
 
 function fail(message: string): never {
   console.error(`${TAG} ${message}`);
@@ -101,6 +118,10 @@ function printSummary(report: MarketSyncReport, files: string[]): void {
     'Rejected by the import rules': s.rejected,
   });
   console.table(s.skipped);
+  const v = s.vanished;
+  console.log(
+    `Gone from the 1C list (linked): ${v.gone}, in stock → 0: ${v.toZero}, guard allows ${v.allowed}${v.guardTripped ? ' — GUARD TRIPPED: nothing zeroed; check rows[].heldByGuard, then re-run with --max-vanished=' + v.toZero : ''}`,
+  );
   const review = report.rows.filter(
     (r) => r.skip && r.skip !== 'file_owned_make',
   );
@@ -172,6 +193,7 @@ async function main(): Promise<number> {
     const report = await service.run(snapshot, {
       dryRun: !args.apply,
       source: host,
+      maxVanished: args.maxVanished,
     });
 
     mkdirSync(args.reportDir, { recursive: true });
@@ -185,6 +207,7 @@ async function main(): Promise<number> {
     printSummary(report, [`${base}.json`, `${base}-issues.csv`]);
 
     if (report.meta.aborted) return 1;
+    if (report.summary.vanished.guardTripped) return VANISHED_GUARD_EXIT_CODE;
     return report.summary.rejected || report.summary.written?.projectionFailures
       ? 2
       : 0;

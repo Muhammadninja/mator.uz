@@ -571,7 +571,8 @@ DV_MARKET_API_URL=https://…/api/market npm run import:drivers-village-market -
 
 `DV_MARKET_API_KEY`, when set, is sent as `X-Market-Key`; it is never printed
 or reported. `--report-dir=` sets where the JSON report and issues CSV go. A
-real run takes the same import lock as §5; exit codes as §5.
+real run takes the same import lock as §5; exit codes as §5, plus `4` when
+the vanished guard held the zeroings back (below; a dry run exits `4` too).
 
 - **Deploy order.** Migration `20261205000000_stock_source_item_code` (adds
   `stocks.source_item_code`, nullable, unique per seller) BEFORE the code: the
@@ -593,7 +594,17 @@ real run takes the same import lock as §5; exit codes as §5.
   Cars, `Корзина` and `Мебель` are never read as parts.
 - **New items** are created only when in stock, under the article (when
   unique and free) or `_`+code, unclassified and without vehicles.
-- Nothing is zeroed for being absent from the API.
+- **Gone from the list → 0** (owner decision 2026-12-15). A linked position
+  whose 1C code is absent from the WHOLE list is set to quantity 0; price,
+  card and link stay, so it comes back when 1C lists the item again. An item
+  still listed — even invalid, moved to `sklad1`, or a car — is not "gone",
+  and a position the API never linked is never touched. Reported under
+  `summary.vanished` and `rows[].vanished` (issue `item_gone_zeroed`).
+- **Vanished guard.** When more would go to 0 in one run than
+  max(20, 2 % of linked positions), NONE is zeroed (`guardTripped`, rows
+  `heldByGuard`, issue `item_gone_held_by_guard`), the rest of the sync is
+  written, and the run exits `4`. Check those rows in 1C; if they are really
+  gone, run once with `--max-vanished=<n>` (the count printed).
 
 ### Manual links (positions the sync will not guess)
 
