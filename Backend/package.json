@@ -28,6 +28,7 @@
     "backfill:catalog": "ts-node --compiler-options '{\"module\":\"commonjs\"}' prisma/backfill-catalog.ts",
     "import:drivers-village": "ts-node --compiler-options '{\"module\":\"commonjs\"}' scripts/import-drivers-village.ts",
     "import:drivers-village-market": "ts-node --compiler-options '{\"module\":\"commonjs\"}' scripts/import-drivers-village-market.ts",
+    "drivers-village-market:link": "ts-node --compiler-options '{\"module\":\"commonjs\"}' scripts/drivers-village-market-link.ts",
     "drivers-village:classify": "ts-node --compiler-options '{\"module\":\"commonjs\"}' scripts/apply-drivers-village-classification.ts",
     "drivers-village:telegram-login": "ts-node --compiler-options '{\"module\":\"commonjs\"}' scripts/drivers-village-telegram-login.ts",
     "drivers-village:telegram-sync": "ts-node --compiler-options '{\"module\":\"commonjs\"}' scripts/drivers-village-telegram-sync.ts",

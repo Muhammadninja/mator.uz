@@ -594,3 +594,29 @@ real run takes the same import lock as §5; exit codes as §5.
 - **New items** are created only when in stock, under the article (when
   unique and free) or `_`+code, unclassified and without vehicles.
 - Nothing is zeroed for being absent from the API.
+
+### Manual links (positions the sync will not guess)
+
+Mostly one file position that 1C holds as several items with the same
+article (`rows[].skip = shared_article`). A person decides:
+
+```bash
+# 1. The review CSV (";", UTF-8, opens in Excel): each such position next to
+#    every item it may be; `suggested` = the one item named exactly like it.
+#    Items of the same article in `sklad1` / SsangYong follow as context
+#    (reason file_owned_group) — then the position is probably theirs: leave it.
+DV_MARKET_API_URL=… npm run drivers-village-market:link -- --review
+# 2. Put 1 in `link` on the right row (at most one per position), save.
+# 3. Dry run, then write. Only stocks.source_item_code is written, in one
+#    transaction; each item is re-read from the API by id first.
+DV_MARKET_API_URL=… npm run drivers-village-market:link -- review.csv
+DV_MARKET_API_URL=… npm run drivers-village-market:link -- review.csv --apply
+# 4. Prices and quantities come with the next sync run.
+```
+
+The position is keyed by `stock_id` (Excel may turn an article into
+`4,82E+12`; the id survives). A pair is refused when the position or the item
+is linked already, either is marked twice, or 1C now has another code under
+the item's id or files it outside the parts the sync reads. Once a folded
+position is linked, the article's other items are new positions under
+`_`+1C code (created when in stock).

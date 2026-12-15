@@ -124,6 +124,49 @@ async function getPage(
   o: typeof DEFAULTS & MarketClientOptions,
   fetchImpl: typeof fetch,
 ): Promise<Page> {
+  return parsePage(await getText(url, o, fetchImpl), url);
+}
+
+/**
+ * One item by its 1C id (GET /autoparts/{id}), or null when 1C has no such
+ * item (404). The raw item, validated by the caller (validateItem).
+ */
+export async function fetchMarketItem(
+  options: MarketClientOptions,
+  id: string,
+): Promise<unknown> {
+  const o = { ...DEFAULTS, ...options };
+  const base = marketBaseUrl(o.baseUrl);
+  const url = new URL(
+    `${base.pathname}/autoparts/${encodeURIComponent(id)}`,
+    base,
+  );
+  const text = await getText(url, o, o.fetchImpl ?? fetch, true);
+  if (text === null) return null;
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    throw new MarketFetchError(`${url.pathname}: the response is not JSON`);
+  }
+}
+
+async function getText(
+  url: URL,
+  o: typeof DEFAULTS & MarketClientOptions,
+  fetchImpl: typeof fetch,
+): Promise<string>;
+async function getText(
+  url: URL,
+  o: typeof DEFAULTS & MarketClientOptions,
+  fetchImpl: typeof fetch,
+  notFoundIsNull: true,
+): Promise<string | null>;
+async function getText(
+  url: URL,
+  o: typeof DEFAULTS & MarketClientOptions,
+  fetchImpl: typeof fetch,
+  notFoundIsNull = false,
+): Promise<string | null> {
   let lastError = '';
   for (let attempt = 0; attempt <= o.retries; attempt += 1) {
     if (attempt > 0) await sleep(o.retryDelayMs * attempt);
@@ -147,12 +190,13 @@ async function getPage(
       lastError = `HTTP ${response.status}`;
       continue;
     }
+    if (notFoundIsNull && response.status === 404) return null;
     if (!response.ok)
       throw new MarketFetchError(`${url.pathname}: HTTP ${response.status}`);
     const text = await response.text();
     if (text.length > MAX_PAGE_BYTES)
       throw new MarketFetchError(`${url.pathname}: page larger than expected`);
-    return parsePage(text, url);
+    return text;
   }
   throw new MarketFetchError(
     `${url.pathname}?${url.searchParams.toString()}: ${o.retries + 1} attempts failed (${lastError})`,

@@ -223,7 +223,10 @@ export class DriversVillageMarketSyncService {
       row.skipDetail = detail;
       return { row, plan: null };
     };
-    if (decision.kind === 'skip') return skip(decision.reason, decision.detail);
+    if (decision.kind === 'skip') {
+      if (decision.candidates.length) row.candidates = decision.candidates;
+      return skip(decision.reason, decision.detail);
+    }
 
     if (decision.kind === 'create') {
       if (itemQuantity(item) <= 0) return null;

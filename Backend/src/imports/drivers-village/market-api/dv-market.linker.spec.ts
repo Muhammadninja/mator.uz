@@ -110,4 +110,30 @@ describe('market API links', () => {
       ).map((d) => d.kind),
     ).toEqual(['skip', 'skip']);
   });
+
+  it('once a person linked the folded position, the article’s other items are new under `_`+code', () => {
+    const items = [
+      { code: 'C1', article: 'A1' },
+      { code: 'C2', article: 'A1' },
+    ];
+    expect(decide(items, [entry(1, 'A1', 'C1')])).toEqual([
+      { kind: 'linked', stockId: 1, sourceCode: 'A1' },
+      { kind: 'create', sourceCode: '_C2' },
+    ]);
+  });
+
+  it('tells a person which positions a skipped item may be', () => {
+    expect(
+      decide(
+        [
+          { code: 'C1', article: 'A1' },
+          { code: 'C2', article: 'A1' },
+        ],
+        [entry(1, 'A1')],
+      ),
+    ).toEqual([
+      expect.objectContaining({ reason: 'shared_article', candidates: ['A1'] }),
+      expect.objectContaining({ reason: 'shared_article', candidates: ['A1'] }),
+    ]);
+  });
 });

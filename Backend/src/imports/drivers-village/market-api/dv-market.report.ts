@@ -30,6 +30,8 @@ export interface MarketRowReport extends RowReport {
   link?: 'linked' | 'article' | 'code' | 'new';
   skip?: MarketSkip;
   skipDetail?: string;
+  /** Skipped only: code_1c of the positions a person may link it to. */
+  candidates?: string[];
 }
 
 export interface MarketSyncReport {

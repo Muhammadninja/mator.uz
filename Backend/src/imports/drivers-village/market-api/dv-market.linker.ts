@@ -12,7 +12,10 @@
  *      that is unique and free, else under `_`+1C code — the file's own rule.
  *
  * Anything that is not exactly one position is never guessed: the item is
- * left out and reported for a person to decide.
+ * left out and reported for a person to decide (dv-market-review.ts), with
+ * the positions it could be (`candidates`). Once a person has linked the
+ * position of a shared article to one of its items, the article's other items
+ * are new positions under `_`+1C code.
  */
 import { code1cIssue } from '../drivers-village-code-key';
 import type { SourceIndexEntry } from '../drivers-village.store';
@@ -42,7 +45,13 @@ export type LinkDecision =
       via: 'article' | 'code';
     }
   | { kind: 'create'; sourceCode: string }
-  | { kind: 'skip'; reason: LinkSkip; detail: string };
+  | {
+      kind: 'skip';
+      reason: LinkSkip;
+      detail: string;
+      /** code_1c of the stored positions a person may link it to; [] if none. */
+      candidates: string[];
+    };
 
 export type LinkItem = Pick<MarketItem, 'code' | 'article'>;
 
@@ -69,6 +78,7 @@ export function resolveLinks(
         kind: 'skip',
         reason: 'duplicate_item_code',
         detail: `1C code ${item.code} is on ${codeCount.get(item.code)} API items`,
+        candidates: [],
       };
     const linked = byItemCode.get(item.code);
     if (linked)
@@ -98,6 +108,7 @@ export function resolveLinks(
         kind: 'skip',
         reason: 'ambiguous_position',
         detail: `stored positions ${[...candidates.values()].map((c) => c.entry.sourceCode).join(', ')} could all be ${item.code}`,
+        candidates: [...candidates.values()].map((c) => c.entry.sourceCode),
       };
     const [only] = candidates.values();
     if (only) {
@@ -106,6 +117,7 @@ export function resolveLinks(
           kind: 'skip',
           reason: 'linked_to_other_item',
           detail: `position ${only.entry.sourceCode} is linked to 1C item ${only.entry.itemCode}`,
+          candidates: [],
         };
       return {
         kind: 'link',
@@ -114,11 +126,13 @@ export function resolveLinks(
         via: only.via,
       };
     }
-    if (item.article && !unique && bySource.has(item.article))
+    const folded = item.article && !unique ? bySource.get(item.article) : null;
+    if (folded && folded.itemCode === null)
       return {
         kind: 'skip',
         reason: 'shared_article',
         detail: `article ${item.article} is on ${articleCount.get(item.article)} API items; the file stored one position for it`,
+        candidates: [folded.sourceCode],
       };
     const articleFree =
       unique && !bySource.has(item.article) && !code1cIssue(item.article);
@@ -144,6 +158,7 @@ export function resolveLinks(
           kind: 'skip',
           reason: 'position_claimed_twice',
           detail: `position ${d.sourceCode} is claimed by more than one API item`,
+          candidates: d.kind === 'link' ? [d.sourceCode] : [],
         }
       : d,
   );
